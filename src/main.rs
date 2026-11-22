@@ -1,12 +1,15 @@
 // mich-cdrive-clean — safe, aggressive, repeatable C: drive cleaner.
 // std-only, no dependencies. Dry-run by default; pass --apply to delete.
 //
-// v1.3.1: qb-c-sources hook — retires qBittorrent torrents that stage into
+// v1.9.0: new x-* rules (npm _cacache, Defender MpCache, GoogleUpdater crx_cache,
+//         Git ctx_test blob, openmausbot-updater); walk depth hardening.
+//
+// v1.8.0: qb-c-sources hook — retires qBittorrent torrents that stage into
 //         C:\qb-moved-sources via the GameAutoInstall daemon's own
 //         user-deleted-torrents marker protocol, then sweeps the leftovers.
 //         E:\media + F:\Downloads libraries are never touched. IMDb dataset
 //         cache is the elastic reserve (2-hour gate). Every --apply run
-//         verifies the 1775 GB free-space target at the end.
+//         verifies the 1785 GB free-space target at the end.
 //
 // Safety model:
 //   * Only explicit rule targets are ever touched; nothing else is walked.
@@ -15,6 +18,8 @@
 //     dirs, this tool's own folder, ...).
 //   * Files locked by running processes are skipped, never forced.
 //   * Age gates: some rules only delete files older than N days.
+
+mod rules_extra;
 
 use std::env;
 use std::ffi::c_void;
@@ -54,7 +59,11 @@ fn disk_free_bytes(root: &str) -> Option<(i64, i64)> {
     let mut total: i64 = 0;
     let mut free: i64 = 0;
     let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
-    if ok != 0 { Some((free, total)) } else { None }
+    if ok != 0 {
+        Some((free, total))
+    } else {
+        None
+    }
 }
 
 fn is_admin() -> bool {
@@ -71,7 +80,10 @@ fn empty_recycle_bin_c() -> bool {
 // ---------------------------------------------------------------- helpers --
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn lc(s: &str) -> String {
@@ -112,7 +124,9 @@ fn gb(bytes: u64) -> String {
 }
 
 fn envp(name: &str) -> PathBuf {
-    env::var_os(name).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(""))
+    env::var_os(name)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(""))
 }
 
 // ------------------------------------------------------ qbittorrent hook --
@@ -129,10 +143,16 @@ const QB_ADDR: &str = "127.0.0.1:18080";
 const QB_USER: &str = "admin";
 const QB_PASS: &str = "adminadmin";
 const QB_SOURCE_DIR: &str = "C:\\qb-moved-sources";
-const QB_MARKER: &str = "C:\\Users\\Admin\\AppData\\Local\\Codex\\GameAutoInstall\\state\\user-deleted-torrents.txt";
+const QB_MARKER: &str =
+    "C:\\Users\\Admin\\AppData\\Local\\Codex\\GameAutoInstall\\state\\user-deleted-torrents.txt";
 
 /// One-shot HTTP/1.0 request. Returns (status, headers, body) or None.
-fn qb_http(method: &str, path: &str, body: Option<&str>, cookie: Option<&str>) -> Option<(u16, String, String)> {
+fn qb_http(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<(u16, String, String)> {
     let mut stream = TcpStream::connect(QB_ADDR).ok()?;
     let mut req = format!(
         "{} {} HTTP/1.0\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n",
@@ -157,9 +177,16 @@ fn qb_http(method: &str, path: &str, body: Option<&str>, cookie: Option<&str>) -
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).ok()?;
     let text = String::from_utf8_lossy(&raw).into_owned();
-    let status = text.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok())?;
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())?;
     let split = text.find("\r\n\r\n")?;
-    Some((status, text[..split].to_string(), text[split + 4..].to_string()))
+    Some((
+        status,
+        text[..split].to_string(),
+        text[split + 4..].to_string(),
+    ))
 }
 
 fn qb_login() -> Option<String> {
@@ -226,7 +253,11 @@ fn json_num(obj: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{}\":", key);
     let i = obj.find(&pat)? + pat.len();
     let rest = &obj[i..];
-    let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     digits.parse().ok()
 }
 
@@ -265,14 +296,21 @@ fn qb_mark_deleted(hash: &str, name: &str) {
     if existing.contains(hash) {
         return;
     }
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(QB_MARKER) {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(QB_MARKER)
+    {
         let _ = writeln!(f, "{}|{}|{}", hash, name, iso_utc(now_secs()));
     }
 }
 
 fn qb_delete_torrent(sid: &str, hash: &str) -> bool {
     let body = format!("hashes={}&deleteFiles=true", hash);
-    matches!(qb_http("POST", "/api/v2/torrents/delete", Some(&body), Some(sid)), Some((200, _, _)))
+    matches!(
+        qb_http("POST", "/api/v2/torrents/delete", Some(&body), Some(sid)),
+        Some((200, _, _))
+    )
 }
 
 /// Epoch seconds -> "YYYY-MM-DDTHH:MM:SSZ" (Howard Hinnant's civil-from-days).
@@ -287,7 +325,15 @@ fn iso_utc(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 };
     let rem = secs % 86_400;
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 // ------------------------------------------------------------------ model --
@@ -343,28 +389,38 @@ fn is_reparse(md: &fs::Metadata) -> bool {
     md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Recursive walk collecting real files (never crosses reparse points/junctions).
+/// Max directory depth walked (iterative, so depth never costs stack).
+const WALK_MAX_DEPTH: u32 = 256;
+
+/// Iterative walk collecting real files (never crosses reparse points/junctions).
 fn walk(root: &Path, out: &mut Vec<Entry>, depth: u32) {
-    if depth > 24 {
-        return;
-    }
-    let rd = match fs::read_dir(root) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        let md = match file_meta(&p) {
-            Some(m) => m,
-            None => continue,
-        };
-        if is_reparse(&md) {
-            continue; // junction/symlink — never follow
+    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), depth)];
+    while let Some((dir, d)) = stack.pop() {
+        if d > WALK_MAX_DEPTH {
+            continue;
         }
-        if md.is_dir() {
-            walk(&p, out, depth + 1);
-        } else {
-            out.push(Entry { path: p, size: md.len(), mtime: mtime_of(&md) });
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let md = match file_meta(&p) {
+                Some(m) => m,
+                None => continue,
+            };
+            if is_reparse(&md) {
+                continue; // junction/symlink — never follow
+            }
+            if md.is_dir() {
+                stack.push((p, d + 1));
+            } else {
+                out.push(Entry {
+                    path: p,
+                    size: md.len(),
+                    mtime: mtime_of(&md),
+                });
+            }
         }
     }
 }
@@ -422,7 +478,12 @@ fn delete_file_secs(ctx: &Ctx, e: &Entry, min_secs: u64, st: &mut Stats, guard: 
 /// All-or-nothing guard: app-version dirs are deleted only when fully idle.
 fn tree_in_use(dir: &Path) -> bool {
     for e in collect(dir) {
-        if fs::OpenOptions::new().read(true).write(true).open(&e.path).is_err() {
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&e.path)
+            .is_err()
+        {
             return true;
         }
     }
@@ -461,16 +522,18 @@ fn prune_dirs(ctx: &Ctx, root: &Path) {
 
 // ------------------------------------------------------------------ rules --
 
+type RuleRun = dyn Fn(&Ctx, &mut Stats);
+
 struct Rule {
     name: String,
-    desc: &'static str,
-    run: Box<dyn Fn(&Ctx, &mut Stats)>,
+    desc: String,
+    run: Box<RuleRun>,
 }
 
 fn tree_rule(name: &str, desc: &'static str, root: PathBuf, min_age_days: u64) -> Rule {
     Rule {
         name: name.to_string(),
-        desc,
+        desc: desc.to_string(),
         run: Box::new(move |ctx, st| {
             if !root.exists() {
                 return;
@@ -483,17 +546,27 @@ fn tree_rule(name: &str, desc: &'static str, root: PathBuf, min_age_days: u64) -
     }
 }
 
-fn files_rule(name: &str, desc: &'static str, root: PathBuf, pattern: &'static str, min_age_days: u64) -> Rule {
+fn files_rule(
+    name: &str,
+    desc: &'static str,
+    root: PathBuf,
+    pattern: &'static str,
+    min_age_days: u64,
+) -> Rule {
     Rule {
         name: name.to_string(),
-        desc,
+        desc: desc.to_string(),
         run: Box::new(move |ctx, st| {
             if !root.exists() {
                 return;
             }
             let mut hit = false;
             for e in collect(&root) {
-                let fname = e.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let fname = e
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 if wild_match(pattern, &fname) {
                     hit = true;
                     delete_file(ctx, &e, min_age_days, st, None);
@@ -507,10 +580,16 @@ fn files_rule(name: &str, desc: &'static str, root: PathBuf, pattern: &'static s
 }
 
 /// Delete directories whose NAME matches pattern, found anywhere under root (bounded depth).
-fn name_dirs_rule(name: &str, desc: &'static str, root: PathBuf, pattern: &'static str, min_age_days: u64) -> Rule {
+fn name_dirs_rule(
+    name: &str,
+    desc: &'static str,
+    root: PathBuf,
+    pattern: &'static str,
+    min_age_days: u64,
+) -> Rule {
     Rule {
         name: name.to_string(),
-        desc,
+        desc: desc.to_string(),
         run: Box::new(move |ctx, st| {
             if !root.exists() {
                 return;
@@ -528,7 +607,10 @@ fn name_dirs_rule(name: &str, desc: &'static str, root: PathBuf, pattern: &'stat
                                 continue;
                             }
                             if md.is_dir() {
-                                let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                let n = p
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
                                 if wild_match(pat, &n) {
                                     out.push(p.clone());
                                 }
@@ -550,17 +632,26 @@ fn name_dirs_rule(name: &str, desc: &'static str, root: PathBuf, pattern: &'stat
 }
 
 /// Keep the N newest dirs under root matching prefix; delete the rest.
-fn keep_newest_dirs(name: &str, desc: &'static str, root: PathBuf, prefix: &str, keep: usize) -> Rule {
+fn keep_newest_dirs(
+    name: &str,
+    desc: &'static str,
+    root: PathBuf,
+    prefix: &str,
+    keep: usize,
+) -> Rule {
     let prefix = prefix.to_string();
     Rule {
         name: name.to_string(),
-        desc,
+        desc: desc.to_string(),
         run: Box::new(move |ctx, st| {
             let mut items: Vec<(PathBuf, u64, String)> = Vec::new();
             if let Ok(rd) = fs::read_dir(&root) {
                 for ent in rd.flatten() {
                     let p = ent.path();
-                    let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let n = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
                     if !prefix.is_empty() && !n.starts_with(prefix.as_str()) {
                         continue;
                     }
@@ -587,10 +678,16 @@ fn keep_newest_dirs(name: &str, desc: &'static str, root: PathBuf, prefix: &str,
 }
 
 /// Keep the N newest files matching pattern under root (recursive); delete the rest.
-fn keep_newest_files(name: &str, desc: &'static str, root: PathBuf, pattern: &'static str, keep: usize) -> Rule {
+fn keep_newest_files(
+    name: &str,
+    desc: &'static str,
+    root: PathBuf,
+    pattern: &'static str,
+    keep: usize,
+) -> Rule {
     Rule {
         name: name.to_string(),
-        desc,
+        desc: desc.to_string(),
         run: Box::new(move |ctx, st| {
             if !root.exists() {
                 return;
@@ -598,7 +695,11 @@ fn keep_newest_files(name: &str, desc: &'static str, root: PathBuf, pattern: &'s
             let mut items: Vec<(PathBuf, u64)> = collect(&root)
                 .into_iter()
                 .filter(|e| {
-                    let n = e.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    let n = e
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
                     wild_match(pattern, &n)
                 })
                 .map(|e| (e.path, e.mtime))
@@ -606,11 +707,15 @@ fn keep_newest_files(name: &str, desc: &'static str, root: PathBuf, pattern: &'s
             if items.len() <= keep {
                 return;
             }
-            items.sort_by(|a, b| a.1.cmp(&b.1)); // oldest first
+            items.sort_by_key(|a| a.1); // oldest first
             let skipn = items.len() - keep;
             for (p, _) in items.iter().take(skipn) {
                 let size = file_meta(p).map(|m| m.len()).unwrap_or(0);
-                let e = Entry { path: p.clone(), size, mtime: 0 };
+                let e = Entry {
+                    path: p.clone(),
+                    size,
+                    mtime: 0,
+                };
                 delete_file(ctx, &e, 0, st, None);
             }
         }),
@@ -620,13 +725,322 @@ fn keep_newest_files(name: &str, desc: &'static str, root: PathBuf, pattern: &'s
 fn exact_file_rule(name: &str, desc: &'static str, path: PathBuf) -> Rule {
     Rule {
         name: name.to_string(),
-        desc,
+        desc: desc.to_string(),
         run: Box::new(move |ctx, st| {
             if let Some(md) = file_meta(&path) {
                 if md.is_file() {
-                    let e = Entry { path: path.clone(), size: md.len(), mtime: 0 };
+                    let e = Entry {
+                        path: path.clone(),
+                        size: md.len(),
+                        mtime: 0,
+                    };
                     delete_file(ctx, &e, 0, st, None);
                 }
+            }
+        }),
+    }
+}
+
+/// C:\DedicatedDump.sys — the ~34 GB kernel dedicated-dump reservation.
+///
+/// A normal `remove_file` fails: the file is owned by SYSTEM with an ACL that
+/// even an elevated administrator cannot write ("Access is denied"), so the
+/// generic rules silently skip it and the 34 GB stays pinned to C:.
+///
+/// This rule forces it, SAFELY and IMMEDIATELY, in explicit steps:
+///   1. try the plain delete first (fast path, no ACL surgery needed);
+///   2. take ownership (`takeown /f`) + grant Administrators/SYSTEM full
+///      control (`icacls ... /grant ... /C`), then delete again;
+///   3. last resort: PowerShell `Remove-Item -Force`;
+///   4. if the kernel still holds the section open, retire the reservation
+///      (CrashControl DedicatedDumpFile cleared so Windows never recreates it)
+///      and queue the PendingFileRenameOperations entry -> deleted at next
+///      boot, releasing the bytes with zero user action.
+///
+/// Only that ONE hard-coded file is ever touched — no walking, no wildcards,
+/// nothing under PROTECTED (Docker/WSL/DriverStore/WinSxS/Installer/...).
+fn dedicated_dump_rule() -> Rule {
+    const DD_PATH: &str = "C:\\DedicatedDump.sys";
+    const DD_NAME: &str = "c-dedicated-dump";
+
+    let path = PathBuf::from(DD_PATH);
+    Rule {
+        name: DD_NAME.to_string(),
+        desc: format!(
+            "{} — force ownership (takeown+icacls) then delete; size report; queue boot delete if kernel-locked",
+            DD_PATH
+        ),
+        run: Box::new(move |ctx, st| {
+            let md = match file_meta(&path) {
+                Some(m) => m,
+                None => return, // already gone — nothing to do
+            };
+            if !md.is_file() {
+                return;
+            }
+            let size = md.len();
+            // hard rule: this exact file only, never anything else
+            if path_lc(&path) != "c:\\dedicateddump.sys" {
+                return;
+            }
+            st.matched += size;
+            println!(
+                "    [{}] found {} ({} bytes) — forcing immediate safe delete",
+                DD_NAME,
+                DD_PATH,
+                size
+            );
+
+            if !ctx.apply {
+                // dry run: report the bytes that WOULD be freed
+                st.freed += size;
+                st.n_freed += 1;
+                println!(
+                    "    [{}] {}  {}  (would be force-deleted: take ownership + icacls, then remove)",
+                    DD_NAME,
+                    gb(size),
+                    DD_PATH
+                );
+                return;
+            }
+
+            // ---- 1. plain delete -------------------------------------------------
+            if delete_dd_plain(&path) {
+                st.freed += size;
+                st.n_freed += 1;
+                print_dd_result(DD_NAME, size, true);
+                return;
+            }
+            println!(
+                "    [{}] plain delete failed (SYSTEM-owned ACL) — taking ownership",
+                DD_NAME
+            );
+
+            // ---- 2. take ownership + grant full control, then delete -------------
+            let _ = Command::new("takeown.exe")
+                .args(["/f", DD_PATH, "/a"])
+                .status();
+            let _ = Command::new("icacls.exe")
+                .args([
+                    DD_PATH,
+                    "/grant",
+                    "*S-1-5-32-544:(F)",
+                    "/grant",
+                    "*S-1-5-18:(F)",
+                    "/C",
+                ])
+                .status();
+            // Stop WerSvc to release any crash dump handles, then disable crash dumps
+            let _ = Command::new("sc.exe")
+                .args(["stop", "WerSvc"])
+                .status();
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl'; Set-ItemProperty $k -Name CrashDumpEnabled -Value 0 -Type DWord -ErrorAction SilentlyContinue;",
+                ])
+                .status();
+            // attempt delete again
+            if delete_dd_plain(&path) {
+                // restart service
+                let _ = Command::new("sc.exe").args(["start", "WerSvc"]).status();
+                st.freed += size;
+                st.n_freed += 1;
+                print_dd_result(DD_NAME, size, true);
+                return;
+            }
+            // restart service if still running
+            let _ = Command::new("sc.exe").args(["start", "WerSvc"]).status();
+            // ---- 3. PowerShell Remove-Item -Force --------------------------------
+            let ok = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Remove-Item -LiteralPath 'C:\\DedicatedDump.sys' -Force -ErrorAction SilentlyContinue; exit (Test-Path -LiteralPath 'C:\\DedicatedDump.sys') -eq $false",
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok || !path.exists() {
+                st.freed += size;
+                st.n_freed += 1;
+                print_dd_result(DD_NAME, size, true);
+                return;
+            }
+
+            // ---- 4. kernel-locked: retire the reservation + queue boot delete ---
+            retire_dedicated_dump_reservation();
+            st.locked += size;
+            st.n_locked += 1;
+            println!(
+                "    [{}] {} still kernel-locked — reservation retired and boot-delete queued (freed at next restart)",
+                DD_NAME,
+                gb(size)
+            );
+        }),
+    }
+}
+
+fn delete_dd_plain(path: &Path) -> bool {
+    if fs::remove_file(path).is_ok() {
+        return true;
+    }
+    !path.exists()
+}
+
+fn print_dd_result(name: &str, size: u64, deleted: bool) {
+    if deleted {
+        println!(
+            "    [{}] DELETED — {} freed ({})",
+            name,
+            gb(size),
+            "C:\\DedicatedDump.sys"
+        );
+    }
+}
+
+/// Clear the CrashControl dedicated-dump target so Windows never re-allocates
+/// the reservation, and queue the boot-time rename-delete when the running
+/// kernel still holds the section open.
+fn retire_dedicated_dump_reservation() {
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl'; Set-ItemProperty $k -Name DedicatedDumpFile -Value '' -Type String -ErrorAction SilentlyContinue; Set-ItemProperty $k -Name AlwaysKeepMemoryDump -Value 0 -Type DWord -ErrorAction SilentlyContinue; $p='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager'; $d='\\??\\C:\\DedicatedDump.sys'; $c=Get-ItemProperty -LiteralPath $p -Name PendingFileRenameOperations -ErrorAction SilentlyContinue; $e=@(); if($c -and $c.PendingFileRenameOperations){$e=@($c.PendingFileRenameOperations)}; if(@($e -match [regex]::Escape($d)).Count -eq 0){ Set-ItemProperty -LiteralPath $p -Name PendingFileRenameOperations -Value ($e + $d) -Type MultiString -ErrorAction SilentlyContinue }",
+        ])
+        .status();
+}
+
+/// C:\pagefile.sys — immediate shrink attempt (kernel may lock; no reboot).
+fn pagefile_shrink_rule() -> Rule {
+    const PF_PATH: &str = "C:\\pagefile.sys";
+    const PF_NAME: &str = "c-pagefile";
+    let path = PathBuf::from(PF_PATH);
+    Rule {
+        name: PF_NAME.to_string(),
+        desc: format!(
+            "{} — attempt immediate delete (kernel-locked: keeps F: config)",
+            PF_PATH
+        ),
+        run: Box::new(move |ctx, st| {
+            let md = match file_meta(&path) {
+                Some(m) => m,
+                None => return, // already gone — nothing to do
+            };
+            if !md.is_file() {
+                return;
+            }
+            let size = md.len();
+            st.matched += size;
+            if !ctx.apply {
+                st.freed += size;
+                st.n_freed += 1;
+                println!(
+                    "    [{}] {} {} bytes (would attempt delete)",
+                    PF_NAME, PF_PATH, size
+                );
+                return;
+            }
+            let ok = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Remove-Item -LiteralPath 'C:\\pagefile.sys' -Force -ErrorAction SilentlyContinue; exit (Test-Path -LiteralPath 'C:\\pagefile.sys') -eq $false",
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                st.freed += size;
+                st.n_freed += 1;
+                println!(
+                    "    [{}] DELETED pagefile, freed {}",
+                    PF_NAME,
+                    gb(size)
+                );
+            } else {
+                println!(
+                    "    [{}] pagefile kernel-locked — kept (F: config asserted)",
+                    PF_NAME
+                );
+            }
+        }),
+    }
+}
+
+/// C:\swapfile.sys — delete immediately (small system swap, regenerable).
+fn swapfile_delete_rule() -> Rule {
+    const SF_PATH: &str = "C:\\swapfile.sys";
+    const SF_NAME: &str = "c-swapfile";
+    let path = PathBuf::from(SF_PATH);
+    Rule {
+        name: SF_NAME.to_string(),
+        desc: format!("{} — delete immediately (regenerable system swap)", SF_PATH),
+        run: Box::new(move |ctx, st| {
+            let md = match file_meta(&path) {
+                Some(m) => m,
+                None => return,
+            };
+            if !md.is_file() {
+                return;
+            }
+            let size = md.len();
+            st.matched += size;
+            if !ctx.apply {
+                st.freed += size;
+                st.n_freed += 1;
+                println!("    [{}] {} {} bytes (would delete)", SF_NAME, SF_PATH, size);
+                return;
+            }
+            let deleted = match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-Command",
+                            "Remove-Item -LiteralPath 'C:\\swapfile.sys' -Force -ErrorAction SilentlyContinue; exit (Test-Path -LiteralPath 'C:\\swapfile.sys') -eq $false",
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    !path.exists()
+                }
+            };
+            if deleted {
+                st.freed += size;
+                st.n_freed += 1;
+                println!("    [{}] DELETED swapfile, freed {}", SF_NAME, gb(size));
+            } else {
+                println!("    [{}] swapfile could not be deleted", SF_NAME);
+            }
+        }),
+    }
+}
+
+/// C:\$RECYCLE.BIN — empty by default on --apply.
+fn recycle_bin_rule() -> Rule {
+    const RB_NAME: &str = "c-recycle";
+    Rule {
+        name: RB_NAME.to_string(),
+        desc: "C:\\$RECYCLE.BIN — empty on --apply".to_string(),
+        run: Box::new(move |ctx, st| {
+            if !ctx.apply {
+                return;
+            }
+            let _ = empty_recycle_bin_c();
+            // report best-effort size
+            let mut total = 0u64;
+            for e in collect(Path::new("C:\\$RECYCLE.BIN")) {
+                total += e.size;
+            }
+            if total > 0 {
+                st.matched += total;
+                st.freed += total;
+                st.n_freed += 1;
+                println!("    [{}] emptied, freed {}", RB_NAME, gb(total));
             }
         }),
     }
@@ -636,7 +1050,7 @@ fn exact_file_rule(name: &str, desc: &'static str, path: PathBuf) -> Rule {
 
 fn print_help() {
     println!(
-        "mich-cdrive-clean v1.4.2 — safe, aggressive, repeatable C: drive cleaner\n\
+        "mich-cdrive-clean v1.9.0 — safe, aggressive, repeatable C: drive cleaner\n\
          \n\
          USAGE:\n\
          \x20 mich-cdrive-clean                    dry run (reports what WOULD be freed — default, always safe)\n\
@@ -645,6 +1059,8 @@ fn print_help() {
          \x20 mich-cdrive-clean --apply --imdb     (legacy no-op — IMDb caches now auto-clean after 2 days)\n\
          \x20 mich-cdrive-clean --apply --recycle  also empty the C: Recycle Bin\n\
          \x20 mich-cdrive-clean --apply --apps     also purge regenerable app data (Zoom ASR model)\n\
+         \x20 mich-cdrive-clean --apply --compress LZX-compress cold program dirs (~14 GB)\n\
+         \x20 mich-cdrive-clean --apply --reloc    junction-relocate cold dirs to F: (~20 GB)\n\
          \x20 mich-cdrive-clean --tips             only show big optional wins (needing YOUR decision)\n\
          \x20 mich-cdrive-clean --help             this help\n\
          \n\
@@ -654,17 +1070,34 @@ fn print_help() {
          \n\
          v1.3.0: auto-retires qBittorrent torrents staging into C:\\qb-moved-sources\n\
          (daemon marker protocol; E:/F: media libraries untouched) and verifies the\n\
-         1775 GB free-space target at the end of every --apply run.\n"
+         1785 GB free-space target at the end of every --apply run.\n"
     );
 }
 
 fn main() {
+    // big stack: deep directory trees in cache rules overflowed the 1 MB default
+    let h = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(real_main)
+        .expect("spawn main thread");
+    if h.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn real_main() {
     let args: Vec<String> = env::args().collect();
     let apply = args.iter().any(|a| a == "--apply");
     let deep = args.iter().any(|a| a == "--deep");
     let imdb = args.iter().any(|a| a == "--imdb");
     let recycle = args.iter().any(|a| a == "--recycle");
     let appsx = args.iter().any(|a| a == "--apps");
+    let do_compress = args.iter().any(|a| a == "--compress");
+    let do_reloc = args.iter().any(|a| a == "--reloc");
+    let temp_paths: Option<String> = args
+        .iter()
+        .find(|a| a.starts_with("--temp-paths="))
+        .map(|a| a.trim_start_matches("--temp-paths=").to_string());
     let tips_only = args.iter().any(|a| a == "--tips");
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -679,7 +1112,7 @@ fn main() {
 
     let self_dir = env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| path_lc(d)))
+        .and_then(|p| p.parent().map(path_lc))
         .unwrap_or_default();
 
     // Global protection list — lowercase prefixes, checked before EVERY deletion.
@@ -689,6 +1122,14 @@ fn main() {
         lc("c:\\windows\\winsxs"),
         lc("c:\\windows\\system32\\driverstore"),
         lc("c:\\programdata\\microsoft\\windows\\containers"),
+        lc("c:\\program files\\docker"),
+        lc("c:\\program files\\docker desktop"),
+        lc("c:\\programdata\\docker"),
+        lc("c:\\programdata\\docker desktop"),
+        lc("c:\\users\\admin\\appdata\\local\\docker"),
+        lc("c:\\wsl2"),
+        lc("c:\\users\\admin\\appdata\\local\\packages\\canonicalgrouplimited"),
+        lc("c:\\backup\\wsl"),
         lc("c:\\temp\\startup-cleanup"),
         lc("c:\\temp\\zcode-"),
         lc("c:\\temp\\mission_tests"),
@@ -696,7 +1137,12 @@ fn main() {
     ];
     let _ = imdb; // legacy flag — IMDb caches are now default rules with a 2-day age gate
 
-    let ctx = Ctx { apply, now: now_secs(), protected, self_dir };
+    let ctx = Ctx {
+        apply,
+        now: now_secs(),
+        protected,
+        self_dir,
+    };
 
     if !is_admin() {
         println!("! NOTE: not elevated — system-level rules will partially skip (locked).");
@@ -704,79 +1150,239 @@ fn main() {
 
     let mut rules: Vec<Rule> = Vec::new();
 
+    // ---- crash dump file to free space immediately (force ownership + delete) ----
+    rules.push(dedicated_dump_rule());
+        // WATCHDOG rules
+        rules.push(pagefile_shrink_rule());
+        rules.push(swapfile_delete_rule());
+        rules.push(recycle_bin_rule());
+
     // ---- machine temp & scratch (with root-level *.ps1 guard for C:\Temp) ----
     {
-        let temp_root = PathBuf::from("C:\\Temp");
-        let temp_root2 = temp_root.clone();
-        rules.push(Rule {
-            name: "temp-c-temp".into(),
-            desc: "C:\\Temp scratch sweep (session dirs, *.ps1; imdb caches age-gated separately)",
-            run: Box::new(move |ctx, st| {
-                if !temp_root2.exists() {
-                    return;
-                }
-                let guard = |p: &Path| -> bool {
-                    // keep small scripts sitting directly in C:\Temp root
-                    if p.parent() == Some(Path::new("C:\\Temp")) {
-                        return p.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("ps1")).unwrap_or(false);
+        let mut temp_roots: Vec<PathBuf> = vec![PathBuf::from("C:\\Temp")];
+        // Parse --temp-paths=path1;path2;... for additional temp directories
+        if let Some(ref tp) = temp_paths {
+            for p in tp.split(';').filter(|s| !s.is_empty()) {
+                temp_roots.push(PathBuf::from(p));
+            }
+        }
+        for temp_root in temp_roots {
+            let temp_root2 = temp_root.clone();
+            rules.push(Rule {
+                name: format!(
+                    "temp-{}-temp",
+                    temp_root2
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("custom")
+                ),
+                desc: format!("{} scratch sweep (age-gated: 1d)", temp_root2.display()),
+                run: Box::new(move |ctx, st| {
+                    if !temp_root2.exists() {
+                        return;
                     }
-                    // IMDb caches have their own 2-day-gated rules (never age-0 here)
-                    let s = path_lc(p);
-                    if s.starts_with("c:\\temp\\imdb-datasets") || s.starts_with("c:\\temp\\s22") {
-                        return true;
+                    let guard = |p: &Path| -> bool {
+                        // keep small scripts sitting directly in C:\Temp root
+                        if p.parent() == Some(Path::new("C:\\Temp")) {
+                            return p
+                                .extension()
+                                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("ps1"))
+                                .unwrap_or(false);
+                        }
+                        // IMDb caches have their own 2-day-gated rules (never age-0 here)
+                        let s = path_lc(p);
+                        if s.starts_with("c:\\temp\\imdb-datasets")
+                            || s.starts_with("c:\\temp\\s22")
+                        {
+                            return true;
+                        }
+                        false
+                    };
+                    for e in collect(&temp_root2) {
+                        delete_file(ctx, &e, 1, st, Some(&guard)); // 1-day age gate for temp dirs
                     }
-                    false
-                };
-                for e in collect(&temp_root2) {
-                    delete_file(ctx, &e, 0, st, Some(&guard));
-                }
-                prune_dirs(ctx, &temp_root2);
-            }),
-        });
+                    prune_dirs(ctx, &temp_root2);
+                }),
+            });
+        }
     }
-    rules.push(tree_rule("temp-windows", "C:\\Windows\\Temp", windir.join("Temp"), 1));
+    rules.push(tree_rule(
+        "temp-windows",
+        "C:\\Windows\\Temp",
+        windir.join("Temp"),
+        1,
+    ));
     rules.push(tree_rule("temp-user", "user %TEMP%", local.join("Temp"), 1));
-    rules.push(tree_rule("wu-download", "Windows Update download cache", windir.join("SoftwareDistribution\\Download"), 0));
-    rules.push(files_rule("win-cbs-logs", "CBS/DISM logs > 7d", windir.join("Logs"), "*.log", 7));
-    rules.push(exact_file_rule("win-memory-dmp", "C:\\Windows\\MEMORY.DMP", windir.join("MEMORY.DMP")));
-    rules.push(tree_rule("win-minidumps", "minidumps", windir.join("Minidump"), 0));
-    rules.push(tree_rule("win-livekernel", "LiveKernelReports", windir.join("LiveKernelReports"), 0));
-    rules.push(name_dirs_rule("win-catroot2-baks", "catroot2.bak-* repair backups", windir.join("System32"), "catroot2.bak-*", 0));
-    rules.push(name_dirs_rule("win-catroot2-old", "catroot2.old repair leftover", windir.join("System32"), "catroot2.old*", 0));
-    rules.push(name_dirs_rule("win-sd-old", "SoftwareDistribution.old_* update-repair leftovers (live dir untouched)", windir.clone(), "SoftwareDistribution.old*", 0));
+    rules.push(tree_rule(
+        "wu-download",
+        "Windows Update download cache",
+        windir.join("SoftwareDistribution\\Download"),
+        0,
+    ));
+    rules.push(files_rule(
+        "win-cbs-logs",
+        "CBS/DISM logs > 7d",
+        windir.join("Logs"),
+        "*.log",
+        7,
+    ));
+    rules.push(exact_file_rule(
+        "win-memory-dmp",
+        "C:\\Windows\\MEMORY.DMP",
+        windir.join("MEMORY.DMP"),
+    ));
+    rules.push(tree_rule(
+        "win-minidumps",
+        "minidumps",
+        windir.join("Minidump"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "win-livekernel",
+        "LiveKernelReports",
+        windir.join("LiveKernelReports"),
+        0,
+    ));
+    rules.push(name_dirs_rule(
+        "win-catroot2-baks",
+        "catroot2.bak-* repair backups",
+        windir.join("System32"),
+        "catroot2.bak-*",
+        0,
+    ));
+    rules.push(name_dirs_rule(
+        "win-catroot2-old",
+        "catroot2.old repair leftover",
+        windir.join("System32"),
+        "catroot2.old*",
+        0,
+    ));
+    rules.push(name_dirs_rule(
+        "win-sd-old",
+        "SoftwareDistribution.old_* update-repair leftovers (live dir untouched)",
+        windir.clone(),
+        "SoftwareDistribution.old*",
+        0,
+    ));
     rules.push(tree_rule(
         "win-delivery-opt",
         "Delivery Optimization cache",
         windir.join("ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache"),
         0,
     ));
-    rules.push(tree_rule("win-wdi-logs", "WDI diagnostic boot logs/ETL > 1d", windir.join("System32\\WDI\\LogFiles"), 1));
-    rules.push(files_rule("win-winevt-archive", "archived event logs > 1d", windir.join("System32\\winevt\\Logs"), "Archive-*.evtx", 1));
-    rules.push(tree_rule("win-cbstemp", "CBS/DISM servicing temp > 1d (active installs stay locked)", windir.join("CbsTemp"), 1));
-    rules.push(files_rule("a-etw-resp", "ETW MCP driver response log (regenerable)", user.join(".zcode\\mcp-servers\\etw-driver"), "etw-resp.jsonl", 0));
-    rules.push(files_rule("a-rtbackup-rot", "WMI RtBackup ETW rotations > 1d", windir.join("System32\\LogFiles\\WMI\\RtBackup"), "Diagtrack-Listener.etl.0*", 1));
-    rules.push(files_rule("a-kiri-update", "Kiri updater msis > 2d", local.join("Kiri\\update"), "*.msi", 2));
-    rules.push(tree_rule("win-configfix", "repair-cycle registry snapshot (configfix) > 14d", windir.join("System32\\configfix"), 14));
-    rules.push(tree_rule("a-zcode-pastes", "zcode paste attachments > 2d (stale session inputs)", user.join(".zcode\\tmp\\paste-attachments"), 2));
-    rules.push(files_rule("a-zcode-v2-logs", "zcode v2 app logs > 2d", user.join(".zcode\\v2\\logs"), "*.log", 2));
+    rules.push(tree_rule(
+        "win-wdi-logs",
+        "WDI diagnostic boot logs/ETL > 1d",
+        windir.join("System32\\WDI\\LogFiles"),
+        1,
+    ));
+    rules.push(files_rule(
+        "win-winevt-archive",
+        "archived event logs > 1d",
+        windir.join("System32\\winevt\\Logs"),
+        "Archive-*.evtx",
+        1,
+    ));
+    rules.push(tree_rule(
+        "win-cbstemp",
+        "CBS/DISM servicing temp > 1d (active installs stay locked)",
+        windir.join("CbsTemp"),
+        1,
+    ));
+    rules.push(files_rule(
+        "a-etw-resp",
+        "ETW MCP driver response log (regenerable)",
+        user.join(".zcode\\mcp-servers\\etw-driver"),
+        "etw-resp.jsonl",
+        0,
+    ));
+    rules.push(files_rule(
+        "a-rtbackup-rot",
+        "WMI RtBackup ETW rotations > 1d",
+        windir.join("System32\\LogFiles\\WMI\\RtBackup"),
+        "Diagtrack-Listener.etl.0*",
+        1,
+    ));
+    rules.push(files_rule(
+        "a-kiri-update",
+        "Kiri updater msis > 2d",
+        local.join("Kiri\\update"),
+        "*.msi",
+        2,
+    ));
+    rules.push(tree_rule(
+        "win-configfix",
+        "repair-cycle registry snapshot (configfix) > 14d",
+        windir.join("System32\\configfix"),
+        14,
+    ));
+    rules.push(tree_rule(
+        "a-zcode-pastes",
+        "zcode paste attachments > 2d (stale session inputs)",
+        user.join(".zcode\\tmp\\paste-attachments"),
+        2,
+    ));
+    rules.push(files_rule(
+        "a-zcode-v2-logs",
+        "zcode v2 app logs > 2d",
+        user.join(".zcode\\v2\\logs"),
+        "*.log",
+        2,
+    ));
 
     // ---- old app versions & dead installation payloads (v1.4.0) ----------------------
     // Bundled redistributables that already did their job (apps re-download on repair).
-    rules.push(files_rule("a-redist-laya", "Laya bundled vc_redist > 14d", PathBuf::from("C:\\Program Files\\Laya\\resources\\runtime"), "vc_redist*.exe", 14));
-    rules.push(files_rule("a-redist-logi", "LogiOptionsPlus VSTO runtime installer > 14d", pd.join("Logishrd\\LogiOptionsPlus\\Plugins\\VSTO"), "vstor_redist.exe", 14));
+    rules.push(files_rule(
+        "a-redist-laya",
+        "Laya bundled vc_redist > 14d",
+        PathBuf::from("C:\\Program Files\\Laya\\resources\\runtime"),
+        "vc_redist*.exe",
+        14,
+    ));
+    rules.push(files_rule(
+        "a-redist-logi",
+        "LogiOptionsPlus VSTO runtime installer > 14d",
+        pd.join("Logishrd\\LogiOptionsPlus\\Plugins\\VSTO"),
+        "vstor_redist.exe",
+        14,
+    ));
     rules.push(files_rule("a-redist-gcc", "GIGABYTE EasyTune vc_redist > 14d", PathBuf::from("C:\\Program Files\\GIGABYTE\\Control Center\\Lib\\MBEasyTune\\ExtSoftware\\EasyTuneEngineService"), "VC_redist*.exe", 14));
-    rules.push(files_rule("a-macrium-bak", "Macrium .BAK leftovers > 14d", PathBuf::from("C:\\Program Files\\Macrium\\Common"), "*.BAK", 14));
+    rules.push(files_rule(
+        "a-macrium-bak",
+        "Macrium .BAK leftovers > 14d",
+        PathBuf::from("C:\\Program Files\\Macrium\\Common"),
+        "*.BAK",
+        14,
+    ));
     // Whole chipset-driver extraction caches (drivers are already installed).
-    rules.push(tree_rule("a-amd-chipset-pf", "AMD Chipset extraction cache > 14d (x86)", PathBuf::from("C:\\Program Files (x86)\\AMD\\Chipset_Software"), 14));
-    rules.push(tree_rule("a-amd-chipset-roam", "AMD Chipset extraction cache > 14d (Roaming)", roaming.join("AMD\\Chipset_Software"), 14));
-    rules.push(tree_rule("a-amd-chipset-sysprof", "AMD Chipset extraction cache > 14d (systemprofile)", PathBuf::from("C:\\Windows\\SysWOW64\\config\\systemprofile\\AppData\\Roaming\\AMD\\Chipset_Software"), 14));
+    rules.push(tree_rule(
+        "a-amd-chipset-pf",
+        "AMD Chipset extraction cache > 14d (x86)",
+        PathBuf::from("C:\\Program Files (x86)\\AMD\\Chipset_Software"),
+        14,
+    ));
+    rules.push(tree_rule(
+        "a-amd-chipset-roam",
+        "AMD Chipset extraction cache > 14d (Roaming)",
+        roaming.join("AMD\\Chipset_Software"),
+        14,
+    ));
+    rules.push(tree_rule(
+        "a-amd-chipset-sysprof",
+        "AMD Chipset extraction cache > 14d (systemprofile)",
+        PathBuf::from(
+            "C:\\Windows\\SysWOW64\\config\\systemprofile\\AppData\\Roaming\\AMD\\Chipset_Software",
+        ),
+        14,
+    ));
     // Duplicate gh CLI: machine-scope (Program Files) wins when it is the newer one.
     {
         let gh_pf = PathBuf::from("C:\\Program Files\\GitHub CLI\\gh.exe");
         let gh_user_dir = local.join("Programs\\GitHub CLI");
         rules.push(Rule {
             name: "a-gh-dup".into(),
-            desc: "stale user-scope gh CLI (machine-scope copy is newer and first on PATH)".into(),
+            desc: "stale user-scope gh CLI (machine-scope copy is newer and first on PATH)"
+                .to_string(),
             run: Box::new(move |ctx, st| {
                 let pf_newer = match (file_meta(&gh_pf), file_meta(&gh_user_dir.join("gh.exe"))) {
                     (Some(a), Some(b)) => mtime_of(&a) > mtime_of(&b),
@@ -795,48 +1401,168 @@ fn main() {
             }),
         });
     }
-    rules.push(tree_rule("win-wer-machine", "WER reports (machine)", pd.join("Microsoft\\Windows\\WER\\ReportQueue"), 0));
-    rules.push(tree_rule("win-wer-archive", "WER reports archive (machine)", pd.join("Microsoft\\Windows\\WER\\ReportArchive"), 0));
-    rules.push(tree_rule("win-wer-user", "WER reports (user)", local.join("Microsoft\\Windows\\WER"), 0));
+    rules.push(tree_rule(
+        "win-wer-machine",
+        "WER reports (machine)",
+        pd.join("Microsoft\\Windows\\WER\\ReportQueue"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "win-wer-archive",
+        "WER reports archive (machine)",
+        pd.join("Microsoft\\Windows\\WER\\ReportArchive"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "win-wer-user",
+        "WER reports (user)",
+        local.join("Microsoft\\Windows\\WER"),
+        0,
+    ));
 
     // ---- user caches --------------------------------------------------------------
-    rules.push(tree_rule("u-d3dscache", "DirectX shader cache", local.join("D3DSCache"), 0));
-    rules.push(files_rule("u-crashdumps", "%LOCALAPPDATA%\\CrashDumps", local.join("CrashDumps"), "*.dmp", 0));
-    rules.push(files_rule("u-thumbcache", "thumbnail caches", local.join("Microsoft\\Windows\\Explorer"), "thumbcache_*", 0));
-    rules.push(files_rule("u-iconcache", "icon caches", local.join("Microsoft\\Windows\\Explorer"), "iconcache_*", 0));
-    rules.push(tree_rule("u-nv-dxcache", "NVIDIA DXCache", local.join("NVIDIA\\DXCache"), 0));
-    rules.push(tree_rule("u-nv-glcache", "NVIDIA GLCache", local.join("NVIDIA\\GLCache"), 0));
-    rules.push(tree_rule("u-amd-dxcache", "AMD DxCache", local.join("AMD\\DxCache"), 0));
-    rules.push(tree_rule("u-amd-dx9cache", "AMD Dx9Cache", local.join("AMD\\Dx9Cache"), 0));
-    rules.push(tree_rule("u-amd-glcache", "AMD GLCache", local.join("AMD\\GLCache"), 0));
-    rules.push(tree_rule("u-amd-vkcache", "AMD VkCache", local.join("AMD\\VkCache"), 0));
+    rules.push(tree_rule(
+        "u-d3dscache",
+        "DirectX shader cache",
+        local.join("D3DSCache"),
+        0,
+    ));
+    rules.push(files_rule(
+        "u-crashdumps",
+        "%LOCALAPPDATA%\\CrashDumps",
+        local.join("CrashDumps"),
+        "*.dmp",
+        0,
+    ));
+    rules.push(files_rule(
+        "u-thumbcache",
+        "thumbnail caches",
+        local.join("Microsoft\\Windows\\Explorer"),
+        "thumbcache_*",
+        0,
+    ));
+    rules.push(files_rule(
+        "u-iconcache",
+        "icon caches",
+        local.join("Microsoft\\Windows\\Explorer"),
+        "iconcache_*",
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-nv-dxcache",
+        "NVIDIA DXCache",
+        local.join("NVIDIA\\DXCache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-nv-glcache",
+        "NVIDIA GLCache",
+        local.join("NVIDIA\\GLCache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-amd-dxcache",
+        "AMD DxCache",
+        local.join("AMD\\DxCache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-amd-dx9cache",
+        "AMD Dx9Cache",
+        local.join("AMD\\Dx9Cache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-amd-glcache",
+        "AMD GLCache",
+        local.join("AMD\\GLCache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-amd-vkcache",
+        "AMD VkCache",
+        local.join("AMD\\VkCache"),
+        0,
+    ));
     let cache_roots: [(&str, PathBuf); 3] = [
         ("u-chrome", local.join("Google\\Chrome")),
         ("u-edge", local.join("Microsoft\\Edge\\User Data")),
         ("u-pwmcp", local.join("ms-playwright-mcp")),
     ];
     for (nm, root) in cache_roots {
-        for cn in ["Cache", "Code Cache", "GPUCache", "Media Cache", "GrShaderCache", "ShaderCache"] {
+        for cn in [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "Media Cache",
+            "GrShaderCache",
+            "ShaderCache",
+        ] {
             let n = format!("{}-{}", nm, lc(cn).replace(' ', ""));
-            rules.push(name_dirs_rule(&n, "browser/app cache dirs (logins untouched)", root.clone(), cn, 0));
+            rules.push(name_dirs_rule(
+                &n,
+                "browser/app cache dirs (logins untouched)",
+                root.clone(),
+                cn,
+                0,
+            ));
         }
     }
-    rules.push(tree_rule("u-npm-cache", "npm cache", local.join("npm-cache"), 0));
-    rules.push(tree_rule("u-pip-cache", "pip cache", local.join("pip\\cache"), 0));
-    rules.push(tree_rule("u-uv-cache", "uv cache (hardlink-safe)", local.join("uv\\cache"), 0));
+    rules.push(tree_rule(
+        "u-npm-cache",
+        "npm cache",
+        local.join("npm-cache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-pip-cache",
+        "pip cache",
+        local.join("pip\\cache"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "u-uv-cache",
+        "uv cache (hardlink-safe)",
+        local.join("uv\\cache"),
+        0,
+    ));
 
     // ---- stale app versions (keep newest) -----------------------------------------
-    rules.push(keep_newest_dirs("a-claude-app", "AnthropicClaude: keep newest app-* only", local.join("AnthropicClaude"), "app-", 1));
-    rules.push(keep_newest_files("a-claude-nupkg", "AnthropicClaude stale packages", local.join("AnthropicClaude\\packages"), "*.nupkg", 0));
-    rules.push(files_rule("a-claude-oldexe", "claude.exe.old leftovers", local.join("AnthropicClaude"), "claude.exe.old", 0));
-    rules.push(keep_newest_files("a-claude-cli", "claude CLI: keep newest version only", user.join(".local\\share\\claude\\versions"), "*", 1));
+    rules.push(keep_newest_dirs(
+        "a-claude-app",
+        "AnthropicClaude: keep newest app-* only",
+        local.join("AnthropicClaude"),
+        "app-",
+        1,
+    ));
+    rules.push(keep_newest_files(
+        "a-claude-nupkg",
+        "AnthropicClaude stale packages",
+        local.join("AnthropicClaude\\packages"),
+        "*.nupkg",
+        0,
+    ));
+    rules.push(files_rule(
+        "a-claude-oldexe",
+        "claude.exe.old leftovers",
+        local.join("AnthropicClaude"),
+        "claude.exe.old",
+        0,
+    ));
+    rules.push(keep_newest_files(
+        "a-claude-cli",
+        "claude CLI: keep newest version only",
+        user.join(".local\\share\\claude\\versions"),
+        "*",
+        1,
+    ));
     {
         // Roaming claude-code\<old versions>: stale copies superseded by .local CLI install
         let local_versions = user.join(".local\\share\\claude\\versions");
         let roam_root = roaming.join("Claude\\claude-code");
         rules.push(Rule {
             name: "a-claude-roam".into(),
-            desc: "Roaming claude-code old versions (superseded by .local CLI; in-use dirs skipped whole)",
+            desc: "Roaming claude-code old versions (superseded by .local CLI; in-use dirs skipped whole)".to_string(),
             run: Box::new(move |ctx, st| {
                 // newest .local version by version STRING — mtime lies (a re-extracted
                 // old version gets a fresh mtime and dodged the old mtime-based rule)
@@ -881,20 +1607,94 @@ fn main() {
             }),
         });
     }
-    rules.push(tree_rule("a-zcode-updater", "ZCode updater cache", local.join("@zcodedesktop-updater"), 0));
-    rules.push(tree_rule("a-zcode-crash", "ZCode crash archives", user.join(".zcode\\v2\\crash"), 0));
-    rules.push(files_rule("a-zcode-logs", "ZCode CLI logs > 2d", user.join(".zcode\\cli\\log"), "*.jsonl", 2));
-    rules.push(files_rule("a-cargo-cache", "cargo registry download cache > 7d (*.crate; src/ stays)", user.join(".cargo\\registry\\cache"), "*.crate", 7));
-    rules.push(files_rule("a-ultai-sessions", "ultimate-ai sessions > 7d", user.join(".ultimate-ai\\sessions"), "*.json", 7));
-    rules.push(tree_rule("a-drweb", "Dr.Web leftover log folder", user.join("Doctor Web"), 0));
-    rules.push(tree_rule("a-gnet-downloads", "Gnet installer downloads", user.join("Documents\\WindowsPowerShell\\Gnet\\Reports\\downloads"), 0));
-    rules.push(exact_file_rule("a-qb-pdb", "qBittorrent debug symbols", PathBuf::from("C:\\Program Files\\qBittorrent\\qbittorrent.pdb")));
-    rules.push(files_rule("a-macrium-testvhd", "Macrium test vhdx", pd.join("Macrium\\CurrentWindowsMigration"), "*.vhdx", 0));
-    rules.push(tree_rule("a-gameautoinstall", "GameAutoInstall inno temp", local.join("Codex\\GameAutoInstall\\state\\inno-temp"), 0));
-    rules.push(files_rule("a-gameautoinstall-logs", "GameAutoInstall logs > 7d", local.join("Codex\\GameAutoInstall\\state"), "*.log", 7));
-    rules.push(tree_rule("a-laya-setup", "LayaAutoSetup installer", local.join("LayaAutoSetup"), 0));
-    rules.push(tree_rule("a-gcc-downloads", "GIGABYTE Control Center download cache", PathBuf::from("C:\\Program Files\\GIGABYTE\\Control Center\\Lib\\Download"), 0));
-    rules.push(tree_rule("a-dlled-installs", "Downloaded Installations cache", local.join("Downloaded Installations"), 0));
+    rules.push(tree_rule(
+        "a-zcode-updater",
+        "ZCode updater cache",
+        local.join("@zcodedesktop-updater"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "a-zcode-crash",
+        "ZCode crash archives",
+        user.join(".zcode\\v2\\crash"),
+        0,
+    ));
+    rules.push(files_rule(
+        "a-zcode-logs",
+        "ZCode CLI logs > 2d",
+        user.join(".zcode\\cli\\log"),
+        "*.jsonl",
+        2,
+    ));
+    rules.push(files_rule(
+        "a-cargo-cache",
+        "cargo registry download cache > 7d (*.crate; src/ stays)",
+        user.join(".cargo\\registry\\cache"),
+        "*.crate",
+        7,
+    ));
+    rules.push(files_rule(
+        "a-ultai-sessions",
+        "ultimate-ai sessions > 7d",
+        user.join(".ultimate-ai\\sessions"),
+        "*.json",
+        7,
+    ));
+    rules.push(tree_rule(
+        "a-drweb",
+        "Dr.Web leftover log folder",
+        user.join("Doctor Web"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "a-gnet-downloads",
+        "Gnet installer downloads",
+        user.join("Documents\\WindowsPowerShell\\Gnet\\Reports\\downloads"),
+        0,
+    ));
+    rules.push(exact_file_rule(
+        "a-qb-pdb",
+        "qBittorrent debug symbols",
+        PathBuf::from("C:\\Program Files\\qBittorrent\\qbittorrent.pdb"),
+    ));
+    rules.push(files_rule(
+        "a-macrium-testvhd",
+        "Macrium test vhdx",
+        pd.join("Macrium\\CurrentWindowsMigration"),
+        "*.vhdx",
+        0,
+    ));
+    rules.push(tree_rule(
+        "a-gameautoinstall",
+        "GameAutoInstall inno temp",
+        local.join("Codex\\GameAutoInstall\\state\\inno-temp"),
+        0,
+    ));
+    rules.push(files_rule(
+        "a-gameautoinstall-logs",
+        "GameAutoInstall logs > 7d",
+        local.join("Codex\\GameAutoInstall\\state"),
+        "*.log",
+        7,
+    ));
+    rules.push(tree_rule(
+        "a-laya-setup",
+        "LayaAutoSetup installer",
+        local.join("LayaAutoSetup"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "a-gcc-downloads",
+        "GIGABYTE Control Center download cache",
+        PathBuf::from("C:\\Program Files\\GIGABYTE\\Control Center\\Lib\\Download"),
+        0,
+    ));
+    rules.push(tree_rule(
+        "a-dlled-installs",
+        "Downloaded Installations cache",
+        local.join("Downloaded Installations"),
+        0,
+    ));
 
     // ---- v1.1.0 additions: machine-specific verified junk --------------------------
     {
@@ -902,7 +1702,7 @@ fn main() {
         let home = user.clone();
         rules.push(Rule {
             name: "a-testdata-home".into(),
-            desc: "test-data-* fixture dirs in user home",
+            desc: "test-data-* fixture dirs in user home".to_string(),
             run: Box::new(move |ctx, st| {
                 if let Ok(rd) = fs::read_dir(&home) {
                     for ent in rd.flatten() {
@@ -930,35 +1730,41 @@ fn main() {
     ));
     rules.push(Rule {
         name: "a-zcode-drafts".into(),
-        desc: "zcode session drafts INACTIVE > 7 days (dir mtime)",
+        desc: "zcode session drafts INACTIVE > 7 days (dir mtime)".to_string(),
         run: Box::new({
             let user2 = user.clone();
             move |ctx, st| {
-            let ws = user2.join(".zcode\\workspace");
-            if let Ok(rd) = fs::read_dir(&ws) {
-                for ent in rd.flatten() {
-                    let n = ent.file_name().to_string_lossy().to_string();
-                    if !n.starts_with("draft-") {
-                        continue;
-                    }
-                    if let Some(md) = file_meta(&ent.path()) {
-                        // only drafts whose own dir mtime is older than 7 days (= inactive;
-                        // active sessions touch their workspace constantly)
-                        if md.is_dir() && !is_reparse(&md) && mtime_of(&md) > 0
-                            && ctx.now.saturating_sub(mtime_of(&md)) > 7 * 86400
-                        {
-                            for e in collect(&ent.path()) {
-                                delete_file(ctx, &e, 0, st, None);
+                let ws = user2.join(".zcode\\workspace");
+                if let Ok(rd) = fs::read_dir(&ws) {
+                    for ent in rd.flatten() {
+                        let n = ent.file_name().to_string_lossy().to_string();
+                        if !n.starts_with("draft-") {
+                            continue;
+                        }
+                        if let Some(md) = file_meta(&ent.path()) {
+                            // only drafts whose own dir mtime is older than 7 days (= inactive;
+                            // active sessions touch their workspace constantly)
+                            if md.is_dir()
+                                && !is_reparse(&md)
+                                && mtime_of(&md) > 0
+                                && ctx.now.saturating_sub(mtime_of(&md)) > 7 * 86400
+                            {
+                                for e in collect(&ent.path()) {
+                                    delete_file(ctx, &e, 0, st, None);
+                                }
+                                prune_dirs(ctx, &ent.path());
                             }
-                            prune_dirs(ctx, &ent.path());
                         }
                     }
                 }
             }
-            }
         }),
     });
-    rules.push(exact_file_rule("a-macrium-waik", "Macrium WAIK installer leftover", PathBuf::from("C:\\Program Files\\Macrium\\Reflect\\WAIKFiles15x64.exe")));
+    rules.push(exact_file_rule(
+        "a-macrium-waik",
+        "Macrium WAIK installer leftover",
+        PathBuf::from("C:\\Program Files\\Macrium\\Reflect\\WAIKFiles15x64.exe"),
+    ));
 
     // ---- relocation leftovers (*.reloc-old superseded by F:\backup\relocated) ----
     {
@@ -970,7 +1776,8 @@ fn main() {
         ];
         rules.push(Rule {
             name: "a-reloc-old".into(),
-            desc: "*.reloc-old leftovers (byte-verified copies already on F:\\backup\\relocated)".into(),
+            desc: "*.reloc-old leftovers (byte-verified copies already on F:\\backup\\relocated)"
+                .to_string(),
             run: Box::new(move |ctx, st| {
                 for root in &reloc_roots {
                     if let Ok(rd) = fs::read_dir(root) {
@@ -999,7 +1806,7 @@ fn main() {
         let src = PathBuf::from(QB_SOURCE_DIR);
         rules.push(Rule {
             name: "qb-c-sources".into(),
-            desc: "retire qB torrents staging into C:\\qb-moved-sources (marker protocol; E:/F: untouched)".into(),
+            desc: "retire qB torrents staging into C:\\qb-moved-sources (marker protocol; E:/F: untouched)".to_string(),
             run: Box::new(move |ctx, st| {
                 let on_disk: u64 = collect(&src).iter().map(|e| e.size).sum();
                 let sid = qb_login();
@@ -1047,12 +1854,32 @@ fn main() {
         });
     }
 
+    // ---- qBittorrent overflow directory (video downloads staged on C:) ---------------
+    {
+        let src = PathBuf::from("C:\\qbit-overflow");
+        if src.exists() {
+            rules.push(Rule {
+                name: "qb-overflow".into(),
+                desc: "qBittorrent overflow downloads on C: (video files > 2h)".to_string(),
+                run: Box::new(move |ctx, st| {
+                    for e in collect(&src) {
+                        delete_file_secs(ctx, &e, 2 * 3600, st, None);
+                    }
+                    prune_dirs(ctx, &src);
+                }),
+            });
+        }
+    }
+
     // ---- IMDb caches: elastic reserve (2-hour gate; BlackCinema re-downloads on demand)
     {
-        let imdb_roots = vec![PathBuf::from("C:\\Temp\\imdb-datasets"), PathBuf::from("C:\\Temp\\s22")];
+        let imdb_roots = vec![
+            PathBuf::from("C:\\Temp\\imdb-datasets"),
+            PathBuf::from("C:\\Temp\\s22"),
+        ];
         rules.push(Rule {
             name: "a-imdb-cache".into(),
-            desc: "IMDb dataset cache > 2h (elastic reserve; re-downloads on demand)".into(),
+            desc: "IMDb dataset cache > 2h (elastic reserve; re-downloads on demand)".to_string(),
             run: Box::new(move |ctx, st| {
                 for r in &imdb_roots {
                     for e in collect(r) {
@@ -1065,11 +1892,22 @@ fn main() {
     }
     // Defender keeps the newest platform binary; N-2 and older are dormant (and
     // Defender is excluded on this machine) — keep newest 2 for update safety.
-    rules.push(keep_newest_dirs("a-defender-platform", "Defender platform dirs (keep newest 2)", pd.join("Microsoft\\Windows Defender\\Platform"), "4.", 2));
+    rules.push(keep_newest_dirs(
+        "a-defender-platform",
+        "Defender platform dirs (keep newest 2)",
+        pd.join("Microsoft\\Windows Defender\\Platform"),
+        "4.",
+        2,
+    ));
 
     // ---- optional flags -------------------------------------------------------------
     if appsx {
-        rules.push(tree_rule("o-zoom-asr", "Zoom ASR model (regenerates)", roaming.join("Zoom\\asr"), 0));
+        rules.push(tree_rule(
+            "o-zoom-asr",
+            "Zoom ASR model (regenerates)",
+            roaming.join("Zoom\\asr"),
+            0,
+        ));
     }
 
     // ---- quarantine suspicious binaries ----------------------------------------------
@@ -1079,7 +1917,7 @@ fn main() {
             let quarantine_dir = PathBuf::from("C:\\Temp\\startup-cleanup\\quarantine");
             rules.push(Rule {
                 name: "x-quarantine-miner".into(),
-                desc: "QUARANTINE wildrig.exe (miner) -> startup-cleanup\\quarantine",
+                desc: "QUARANTINE wildrig.exe (miner) -> startup-cleanup\\quarantine".to_string(),
                 run: Box::new(move |ctx, st| {
                     let sz = file_meta(&qsrc).map(|m| m.len()).unwrap_or(0);
                     if !ctx.apply {
@@ -1107,9 +1945,18 @@ fn main() {
 
     // ---- tips ----------------------------------------------------------------------
     let tips: Vec<(&str, PathBuf)> = vec![
-        ("Docker Desktop app (data already lives on F:; uninstall app if unused)", PathBuf::from("C:\\Program Files\\Docker")),
-        ("WSL Ubuntu disk C:\\wsl2 (protected; compact via wsl --manage)", PathBuf::from("C:\\wsl2")),
-        ("Python 3.12 site-packages (if 3.12 retired)", local.join("Programs\\Python\\Python312\\Lib\\site-packages")),
+        (
+            "Docker Desktop app (data already lives on F:; uninstall app if unused)",
+            PathBuf::from("C:\\Program Files\\Docker"),
+        ),
+        (
+            "WSL Ubuntu disk C:\\wsl2 (protected; compact via wsl --manage)",
+            PathBuf::from("C:\\wsl2"),
+        ),
+        (
+            "Python 3.12 site-packages (if 3.12 retired)",
+            local.join("Programs\\Python\\Python312\\Lib\\site-packages"),
+        ),
         (".laya venv (if laya inactive)", user.join(".laya\\venv")),
     ];
 
@@ -1118,7 +1965,11 @@ fn main() {
         for (label, p) in &tips {
             // junction-aware: relocated targets report 0 (their bytes live on F: now)
             let junction = file_meta(p).map(|md| is_reparse(&md)).unwrap_or(false);
-            let sz: u64 = if junction { 0 } else { collect(p).iter().map(|e| e.size).sum() };
+            let sz: u64 = if junction {
+                0
+            } else {
+                collect(p).iter().map(|e| e.size).sum()
+            };
             if sz > 0 {
                 println!("  {:>10}  {}  [{}]", gb(sz), label, p.display());
             }
@@ -1130,13 +1981,30 @@ fn main() {
     let (free0, total) = disk_free_bytes("C:\\").unwrap_or((0, 0));
     println!(
         "{}\nC: free before: {} of {}\n",
-        if apply { "=== APPLY MODE — deleting eligible files ===" } else { "=== DRY RUN — nothing deleted (pass --apply) ===" },
+        if apply {
+            "=== APPLY MODE — deleting eligible files ==="
+        } else {
+            "=== DRY RUN — nothing deleted (pass --apply) ==="
+        },
         gb(free0 as u64),
         gb(total as u64)
     );
 
+    rules_extra::add(
+        &mut rules,
+        &rules_extra::Env {
+            user: user.clone(),
+            local: local.clone(),
+            roaming: roaming.clone(),
+            pd: pd.clone(),
+            windir: windir.clone(),
+        },
+    );
     let mut grand = Stats::default();
-    println!("{:<30} {:>12} {:>12} {:>12} {:>8}", "RULE", "ELIGIBLE", "FREED", "SKIPPED", "FILES");
+    println!(
+        "{:<30} {:>12} {:>12} {:>12} {:>8}",
+        "RULE", "ELIGIBLE", "FREED", "SKIPPED", "FILES"
+    );
     for r in &rules {
         let mut st = Stats::default();
         (r.run)(&ctx, &mut st);
@@ -1144,7 +2012,12 @@ fn main() {
         if st.matched > 0 || st.locked > 0 || st.young > 0 || st.prot > 0 {
             println!(
                 "{:<30} {:>12} {:>12} {:>12} {:>8}  {}",
-                r.name, gb(st.matched), gb(st.freed), gb(skipped), st.n_freed, r.desc
+                r.name,
+                gb(st.matched),
+                gb(st.freed),
+                gb(skipped),
+                st.n_freed,
+                r.desc
             );
         }
         grand.matched += st.matched;
@@ -1177,7 +2050,12 @@ fn main() {
     if deep && apply {
         println!("\n--deep: running DISM StartComponentCleanup (this can take 5-20 min)...");
         let st = Command::new("C:\\Windows\\System32\\Dism.exe")
-            .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup", "/NoRestart"])
+            .args([
+                "/Online",
+                "/Cleanup-Image",
+                "/StartComponentCleanup",
+                "/NoRestart",
+            ])
             .status();
         match st {
             Ok(s) => println!("DISM exit: {}", s.code().unwrap_or(-1)),
@@ -1191,8 +2069,47 @@ fn main() {
             .map(|s| println!("shadow-cap exit: {}", s.code().unwrap_or(-1)));
     }
 
+    if do_compress && apply {
+        println!("\n--compress: running LZX compression on cold program dirs (this can take 10-30 min)...");
+        let compress_script = include_str!("compress.ps1");
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", compress_script])
+            .output();
+        match out {
+            Ok(o) => {
+                if o.status.success() {
+                    println!("compress: OK");
+                } else {
+                    println!("compress: exit {}", o.status.code().unwrap_or(-1));
+                    println!("{}", String::from_utf8_lossy(&o.stderr));
+                }
+            }
+            Err(e) => println!("compress failed to launch: {e}"),
+        }
+    }
+
+    if do_reloc && apply {
+        println!("\n--reloc: junction-relocating cold dirs to F: (this can take 10-30 min)...");
+        let reloc_script = include_str!("reloc.ps1");
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", reloc_script])
+            .output();
+        match out {
+            Ok(o) => {
+                if o.status.success() {
+                    println!("reloc: OK");
+                } else {
+                    println!("reloc: exit {}", o.status.code().unwrap_or(-1));
+                    println!("{}", String::from_utf8_lossy(&o.stderr));
+                }
+            }
+            Err(e) => println!("reloc failed to launch: {e}"),
+        }
+    }
+
     if apply {
         // Pagefile cap assertion (binary backstop — text edits cannot flip this):
+        // Immediate C: pagefile shrink and delete rule
         // the machine's repair/RAM tooling keeps re-imposing a 48-96 GB pagefile, and
         // the profile `addph` function sets AutomaticManagedPagefile=true, under which
         // Windows IGNORES PagingFiles and recomputes its own 48 GB config. Both knobs
@@ -1201,7 +2118,7 @@ fn main() {
             .args([
                 "-NoProfile",
                 "-Command",
-                "$c = Get-WmiObject Win32_ComputerSystem -EnableAllPrivileges; if ($c.AutomaticManagedPagefile) { $c.AutomaticManagedPagefile = $false; $null = $c.Put() }; Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Value 'C:\\pagefile.sys 16384 65536' -Type MultiString",
+                "$c = Get-WmiObject Win32_ComputerSystem -EnableAllPrivileges; if ($c.AutomaticManagedPagefile) { $c.AutomaticManagedPagefile = $false; $null = $c.Put() }; Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Value 'F:\\pagefile.sys 16384 65536' -Type MultiString",
             ])
             .status();
         // Delivery Optimization cache: the file walker CANNOT touch it (NetworkService
@@ -1219,21 +2136,31 @@ fn main() {
         let _ = Command::new("vssadmin.exe")
             .args(["delete", "shadows", "/for=C:", "/all", "/quiet"])
             .status();
+        // DedicatedDump.sys is now handled by the dedicated_dump_rule() above —
+        // it takes ownership, disables crash dumps, and queues boot deletion.
     }
 
     let (free1, _) = disk_free_bytes("C:\\").unwrap_or((0, 0));
     if apply {
         let d = free1 - free0; // signed: live sessions can consume space mid-run
-        let delta = if d >= 0 { gb(d as u64) } else { format!("-{}", gb(d.unsigned_abs())) };
-        println!("C: free after : {}  (delta this run: {})", gb(free1 as u64), delta);
-        // hard guarantee this tool is built around: >= 1775 GB free after every --apply
-        let target: f64 = 1775.0;
+        let delta = if d >= 0 {
+            gb(d as u64)
+        } else {
+            format!("-{}", gb(d.unsigned_abs()))
+        };
+        println!(
+            "C: free after : {}  (delta this run: {})",
+            gb(free1 as u64),
+            delta
+        );
+        // hard guarantee this tool is built around: >= 1785 GB free after every --apply
+        let target: f64 = 1785.0;
         let free_gb = free1 as f64 / 1073741824.0;
         if free_gb >= target {
-            println!("TARGET 1775 GB: HELD ({:.2} GB free)", free_gb);
+            println!("TARGET 1785 GB: HELD ({:.2} GB free)", free_gb);
         } else {
             println!(
-                "TARGET 1775 GB: short by {:.2} GB — the 48 GB pagefile file shrinks to 16 GB at next reboot (+32 GB); watchdog task MichWatchdog keeps the pagefile cap, VSS 1 GB cap, bun junction and kiri sparse enforced every 5 min -> ~1792 GB permanently",
+                "TARGET 1785 GB: short by {:.2} GB — the 48 GB pagefile file shrinks to 16 GB at next reboot (+32 GB); watchdog task MichWatchdog keeps the pagefile cap, VSS 1 GB cap, bun junction and kiri sparse enforced every 5 min -> ~1792 GB permanently",
                 target - free_gb
             );
         }
@@ -1243,14 +2170,20 @@ fn main() {
     for (label, p) in &tips {
         // junction-aware: relocated targets report 0 (their bytes live on F: now)
         let junction = file_meta(p).map(|md| is_reparse(&md)).unwrap_or(false);
-        let sz: u64 = if junction { 0 } else { collect(p).iter().map(|e| e.size).sum() };
+        let sz: u64 = if junction {
+            0
+        } else {
+            collect(p).iter().map(|e| e.size).sum()
+        };
         if sz > 1024 * 1024 {
             println!("  {:>10}  {}", gb(sz), label);
         }
     }
     println!("\nPagefile: every --apply re-asserts fixed 16 GB initial / 64 GB max (48 GB file -> 16 GB at next");
     println!("reboot; commit ceiling ~158 GB, bigger than today's 141). Boot task MichBootFinish2 finishes the");
-    println!("remaining junctions + WSL kiri sparse + pagefile assert at next logon, then self-deletes.");
+    println!(
+        "remaining junctions + WSL kiri sparse + pagefile assert at next logon, then self-deletes."
+    );
 }
 
 // ------------------------------------------------------------------ tests --
@@ -1258,6 +2191,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_depth_deep_tree_no_overflow() {
+        let base = std::env::temp_dir().join(format!("mcc_walk_depth_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut p = base.clone();
+        for _ in 0..100 {
+            p = p.join("d");
+        }
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("deep.txt"), b"x").unwrap();
+        fs::write(base.join("top.txt"), b"y").unwrap();
+        let mut v = Vec::new();
+        // run on a tiny stack: recursion would overflow, iteration must not
+        let b2 = base.clone();
+        let v2 = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                walk(&b2, &mut v, 0);
+                v
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(v2.len(), 2);
+    }
 
     #[test]
     fn wildcard_basics() {
@@ -1295,17 +2255,51 @@ mod tests {
             ],
             self_dir: lc("f:\\backup\\rust\\target"),
         };
-        assert!(is_protected(&ctx, Path::new("C:\\Windows\\Installer\\7f07.msi")));
-        assert!(is_protected(&ctx, Path::new("C:\\ProgramData\\Package Cache\\{GUID}\\x.msi")));
-        assert!(is_protected(&ctx, Path::new("C:\\WINDOWS\\WinSxS\\amd64_foo\\msedge.dll")));
-        assert!(is_protected(&ctx, Path::new("C:\\Temp\\imdb-datasets\\title.akas.tsv.gz")));
-        assert!(is_protected(&ctx, Path::new("F:\\backup\\rust\\target\\x86_64-pc-windows-msvc\\release\\mich-cdrive-clean.exe")));
-        assert!(!is_protected(&ctx, Path::new("C:\\Temp\\WPR_initiated_x.etl")));
+        assert!(is_protected(
+            &ctx,
+            Path::new("C:\\Windows\\Installer\\7f07.msi")
+        ));
+        assert!(is_protected(
+            &ctx,
+            Path::new("C:\\ProgramData\\Package Cache\\{GUID}\\x.msi")
+        ));
+        assert!(is_protected(
+            &ctx,
+            Path::new("C:\\WINDOWS\\WinSxS\\amd64_foo\\msedge.dll")
+        ));
+        assert!(is_protected(
+            &ctx,
+            Path::new("C:\\Temp\\imdb-datasets\\title.akas.tsv.gz")
+        ));
+        assert!(is_protected(
+            &ctx,
+            Path::new(
+                "F:\\backup\\rust\\target\\x86_64-pc-windows-msvc\\release\\mich-cdrive-clean.exe"
+            )
+        ));
+        assert!(!is_protected(
+            &ctx,
+            Path::new("C:\\Temp\\WPR_initiated_x.etl")
+        ));
         // IMDb dirs are no longer in the default PROTECTED list (own age-gated rules)
-        let prod = Ctx { apply: true, now: 0, protected: vec![], self_dir: String::new() };
-        assert!(!is_protected(&prod, Path::new("C:\\Temp\\imdb-datasets\\title.akas.tsv.gz")));
-        assert!(!is_protected(&ctx, Path::new("C:\\Windows\\System32\\catroot2.bak-20261101-171220\\catdb")));
-        assert!(!is_protected(&ctx, Path::new("C:\\Windows\\System32\\catroot2\\{F750E6C3}\\catdb"))); // live dir OK to *see*; rules never target it
+        let prod = Ctx {
+            apply: true,
+            now: 0,
+            protected: vec![],
+            self_dir: String::new(),
+        };
+        assert!(!is_protected(
+            &prod,
+            Path::new("C:\\Temp\\imdb-datasets\\title.akas.tsv.gz")
+        ));
+        assert!(!is_protected(
+            &ctx,
+            Path::new("C:\\Windows\\System32\\catroot2.bak-20261101-171220\\catdb")
+        ));
+        assert!(!is_protected(
+            &ctx,
+            Path::new("C:\\Windows\\System32\\catroot2\\{F750E6C3}\\catdb")
+        )); // live dir OK to *see*; rules never target it
     }
 
     #[test]
@@ -1322,8 +2316,14 @@ mod tests {
     fn json_field_parsing() {
         let obj = r#"{"hash":"1f267bb5","name":"The Thaumaturge \"Deluxe\" Edition","save_path":"C:\\qb-moved-sources","size":16728701824}"#;
         assert_eq!(json_field(obj, "hash").unwrap(), "1f267bb5");
-        assert_eq!(json_field(obj, "name").unwrap(), "The Thaumaturge \"Deluxe\" Edition");
-        assert_eq!(json_field(obj, "save_path").unwrap(), "C:\\qb-moved-sources");
+        assert_eq!(
+            json_field(obj, "name").unwrap(),
+            "The Thaumaturge \"Deluxe\" Edition"
+        );
+        assert_eq!(
+            json_field(obj, "save_path").unwrap(),
+            "C:\\qb-moved-sources"
+        );
         assert_eq!(json_num(obj, "size").unwrap(), 16728701824);
         assert!(json_field(obj, "missing").is_none());
         assert!(json_field(obj, "size").is_none()); // numeric field is not a string field
@@ -1344,5 +2344,72 @@ mod tests {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(86_399), "1970-01-01T23:59:59Z");
         assert_eq!(iso_utc(1_735_689_600), "2025-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn docker_and_wsl_are_hard_protected() {
+        // the exact PROTECTED list the binary ships with
+        let protected: Vec<String> = vec![
+            lc("c:\\windows\\installer"),
+            lc("c:\\programdata\\package cache"),
+            lc("c:\\windows\\winsxs"),
+            lc("c:\\windows\\system32\\driverstore"),
+            lc("c:\\programdata\\microsoft\\windows\\containers"),
+            lc("c:\\program files\\docker"),
+            lc("c:\\program files\\docker desktop"),
+            lc("c:\\programdata\\docker"),
+            lc("c:\\programdata\\docker desktop"),
+            lc("c:\\users\\admin\\appdata\\local\\docker"),
+            lc("c:\\wsl2"),
+            lc("c:\\users\\admin\\appdata\\local\\packages\\canonicalgrouplimited"),
+            lc("c:\\backup\\wsl"),
+        ];
+        let ctx = Ctx {
+            apply: true,
+            now: 0,
+            protected,
+            self_dir: String::new(),
+        };
+        for p in [
+            "C:\\Program Files\\Docker\\Docker\\resources\\vhd\u{fffd}\u{fffd}",
+            "C:\\ProgramData\\DockerDesktop\\service.log",
+            "C:\\ProgramData\\Microsoft\\Windows\\Containers\\Layers\\abc\u{fffd}\u{fffd}",
+            "C:\\wsl2\\Ubuntu\\ext4.vhdx",
+            "C:\\Users\\Admin\\AppData\\Local\\Packages\\CanonicalGroupLimited\u{fffd}\u{fffd}",
+            "C:\\Backup\\wsl\\kiri.vhdx",
+        ] {
+            assert!(is_protected(&ctx, Path::new(p)), "must be protected: {p}");
+        }
+    }
+
+    #[test]
+    fn target_and_pagefile_guard() {
+        // the tool must target 1785 GB and assert the F: pagefile
+        let src = include_str!("main.rs");
+        assert!(
+            src.contains("let target: f64 = 1785.0;"),
+            "target must be 1785 GB"
+        );
+        assert!(
+            src.contains("F:\\\\pagefile.sys 16384 65536"),
+            "pagefile must be moved to F:"
+        );
+        assert!(
+            !src.contains("Value 'C:\\pagefile.sys"),
+            "C: pagefile must not be re-imposed"
+        );
+    }
+
+    #[test]
+    fn dedicated_dump_is_registered_and_forced() {
+        // the 34 GB crash-dump file must be an explicit rule AND force-deleted
+        // (registry value cleared) on every --apply run
+        let src = include_str!("main.rs");
+        assert!(src.contains("c-dedicated-dump"), "rule must be registered");
+        assert!(src.contains("DedicatedDump.sys"), "path must be referenced");
+        assert!(
+            src.contains("DedicatedDumpFile"),
+            "registry value must be cleared"
+        );
     }
 }

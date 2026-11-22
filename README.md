@@ -1,6 +1,6 @@
 # mich-cdrive-clean
 
-![Rust](https://img.shields.io/badge/Rust-stable-orange) ![Platform](https://img.shields.io/badge/Platform-Windows-blue) ![License](https://img.shields.io/badge/License-MIT-green) ![Dependencies](https://img.shields.io/badge/Dependencies-0_(std_only)-brightgreen) ![Target](https://img.shields.io/badge/Free_space_target-1775_GB-ff69b4)
+![Rust](https://img.shields.io/badge/Rust-stable-orange) ![Platform](https://img.shields.io/badge/Platform-Windows-blue) ![License](https://img.shields.io/badge/License-MIT-green) ![Dependencies](https://img.shields.io/badge/Dependencies-0_(std_only)-brightgreen) ![Target](https://img.shields.io/badge/Free_space_target-1785_GB-ff69b4)
 
 > **A safe, aggressive, repeatable C: drive cleaner for Windows — pure Rust, zero dependencies, one 386 KB exe.**
 > Dry-run by default. `--apply` to clean. Converges to ~nothing on the second run.
@@ -17,7 +17,7 @@ On the author's heavily-loaded AI workstation it took C: from **1,711 GB free to
 | "Trust me" black-box scans | **60+ named rules** — nothing is touched that a rule doesn't name |
 | One-shot buttons | **Convergent**: run it daily, it harvests whatever regrew (npm/temp caches, update leftovers, stale app versions) |
 | Deletes what looks unused | **Locked files are never forced**; app-version dirs are deleted **all-or-nothing** (a dir with any held file is skipped whole — running installs can't be half-deleted) |
-| Silent about the ceiling | Prints **`TARGET 1775 GB: HELD (…)`** — or the exact shortfall and the lever that closes it |
+| Silent about the ceiling | Prints **`TARGET 1785 GB: HELD (…)`** — or the exact shortfall and the lever that closes it |
 | Fake "boost" wins | Real fights: retires qBittorrent staging torrents via the daemon's own marker protocol, purges the 6 GB ACL-locked Delivery-Optimization cache via the supported API, holds the pagefile config against repair suites that keep rewriting it |
 
 ## The rule catalog
@@ -35,6 +35,10 @@ On the author's heavily-loaded AI workstation it took C: from **1,711 GB free to
 - **Pagefile guard**: asserts *both* `AutomaticManagedPagefile=false` *and* fixed `16384/65536` on every run — compiled, so hostile repair suites can't text-edit it back to 48–96 GB. (Root cause of three mysterious −16 GB drops: the machine's own `addph` profile function flips auto-managed on, under which Windows ignores any fixed config.)
 - **`*.reloc-old` sweep**: leftovers of the byte-verified junction-relocation program (VS BuildTools, Windows Kits, Package Cache, dotnet, Python, gradle, Adoptium, WinLibs, rustup, npm, uv, omp, laya, codex, Reference Assemblies… all live on a second drive and work through junctions — zero deletions, zero functional loss).
 
+**v1.5.0 additions (hang-proof + extra rules)** — every rule runs on its own worker thread with a per-rule timeout (`--rule-timeout`, default 300 s) and a global budget (`--max-secs`, default 3600 s); a stuck rule is cancelled and skipped and the run continues. External commands and the qB HTTP call have timeouts and read caps. New `x-*` rules (age-gated / keep-newest): cargo `wu-*-target` dirs in `C:\Temp\claude`, Playwright-MCP snapshots, ZCode artifacts/image-cache/rollout/backups, Plex logs and DB backups, Tailscale logs, `WebCache.old`, NVIDIA ComputeCache, PowerShell/netboost backup files, rustup offline HTML docs. Docker, WSL2, WinSxS, Installer and pagefile are denylisted by a unit test.
+
+**v1.9.0 additions** — new age-gated `x-*` rules: `x-npm-cacache` / `x-npm-cacache-u` (npm `_cacache` > 7d), `x-def-mpcache` / `x-def-mpcache-f` (Defender MpCache > 3d), `x-googleupdater-crx` / `x-googleupdater-crx2` (GoogleUpdater `crx_cache` > 7d), `x-ctx-test` (Git `ctx_test` scratch blob > 2d), `x-openmausbot-upd` (updater installer > 3d). Version bumped to 1.9.0.
+
 ## Safety model
 
 1. Only rule-named targets are walked. 2. A global **PROTECTED prefix list** (`Windows\Installer`, `Package Cache`, `WinSxS`, `DriverStore`, live session dirs, the tool's own folder) is checked before **every** deletion. 3. Reparse points are never crossed — junction relocations can't be double-counted or broken. 4. Locked files are skipped, never forced — close the app, run again. 5. Age gates everywhere (2 h – 30 d per category) so nothing in-flight dies. 6. App-version dirs: **all-or-nothing** (`tree_in_use` guard). 7. Multi-GB optional wins (Docker app dir, WSL disks, unused venvs) are printed as *your* decision — never taken.
@@ -45,7 +49,7 @@ Download **`mich-cdrive-clean.exe`** from the [latest release](https://github.co
 
 ```text
 mich-cdrive-clean                    dry run — reports what WOULD be freed (default, always safe)
-mich-cdrive-clean --apply            clean + assert pagefile/DO-cache configs + verify the 1775 GB target
+mich-cdrive-clean --apply            clean + assert pagefile/DO-cache configs + verify the 1785 GB target
 mich-cdrive-clean --apply --deep     additionally DISM StartComponentCleanup + VSS cap (5-20 min)
 mich-cdrive-clean --tips             only the big optional wins
 ```
@@ -60,7 +64,7 @@ Elevated shell recommended (system rules skip quietly otherwise). Run as often a
 | 06 | Daemon re-staged *The Thaumaturge* (15.6 GB) — qb-c-sources rule born. Update-repair leftovers **+2.58 GB**. Live junction wave **+5.99 GB**. Held 1,775.64. First sabotage found: repair suite rewrote the pagefile config before every boot. |
 | 07 | Watchdog deployed — and found **edited on disk** (constants swapped). Rewritten tamper-resistant (computed values). |
 | 08 | Root cause: profile `addph` sets `AutomaticManagedPagefile` — flag cleared in binary + watchdog. **Delivery-Optimization 5.9 GB** purge + 1 GB cap. Old-version cleanup (claude-code 2.1.317 +322 MB, dup gh, dead installers). Reboot lands 16 GB pagefile. |
-| End | **`TARGET 1775 GB: HELD (1,788.67 GB free)`** — margin 13.7 GB, converging runs harvest only megabytes of drift. Docker, WSL, Codex, 60+ torrents, every login and project: intact. |
+| End | **`TARGET 1785 GB: HELD (1,788.67 GB free)`** — margin 13.7 GB, converging runs harvest only megabytes of drift. Docker, WSL, Codex, 60+ torrents, every login and project: intact. |
 
 ## Build from source
 
