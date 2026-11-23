@@ -892,10 +892,9 @@ fn delete_dd_plain(path: &Path) -> bool {
 fn print_dd_result(name: &str, size: u64, deleted: bool) {
     if deleted {
         println!(
-            "    [{}] DELETED — {} freed ({})",
+            "    [{}] DELETED — {} freed (C:\\DedicatedDump.sys)",
             name,
-            gb(size),
-            "C:\\DedicatedDump.sys"
+            gb(size)
         );
     }
 }
@@ -1148,10 +1147,8 @@ fn real_main() {
         println!("! NOTE: not elevated — system-level rules will partially skip (locked).");
     }
 
-    let mut rules: Vec<Rule> = Vec::new();
-
     // ---- crash dump file to free space immediately (force ownership + delete) ----
-    rules.push(dedicated_dump_rule());
+    let mut rules: Vec<Rule> = vec![dedicated_dump_rule()];
         // WATCHDOG rules
         rules.push(pagefile_shrink_rule());
         rules.push(swapfile_delete_rule());
@@ -1191,12 +1188,7 @@ fn real_main() {
                         }
                         // IMDb caches have their own 2-day-gated rules (never age-0 here)
                         let s = path_lc(p);
-                        if s.starts_with("c:\\temp\\imdb-datasets")
-                            || s.starts_with("c:\\temp\\s22")
-                        {
-                            return true;
-                        }
-                        false
+                        s.starts_with("c:\\temp\\imdb-datasets") || s.starts_with("c:\\temp\\s22")
                     };
                     for e in collect(&temp_root2) {
                         delete_file(ctx, &e, 1, st, Some(&guard)); // 1-day age gate for temp dirs
@@ -2000,6 +1992,20 @@ fn real_main() {
             windir: windir.clone(),
         },
     );
+    // v1.9.0 --only=a,b : run only rules whose name contains any listed substring
+    if let Some(list) = args.iter().find_map(|a| a.strip_prefix("--only=")) {
+        let pats: Vec<String> = list
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !pats.is_empty() {
+            rules.retain(|r| {
+                let n = r.name.to_lowercase();
+                pats.iter().any(|p| n.contains(p.as_str()))
+            });
+        }
+    }
     let mut grand = Stats::default();
     println!(
         "{:<30} {:>12} {:>12} {:>12} {:>8}",
