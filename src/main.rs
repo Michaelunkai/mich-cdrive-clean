@@ -54,6 +54,10 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn free_bytes_c() -> u64 {
+    disk_free_bytes("C:\\").map(|(f, _)| f.max(0) as u64).unwrap_or(0)
+}
+
 fn disk_free_bytes(root: &str) -> Option<(i64, i64)> {
     let w = to_wide(root);
     let mut avail: i64 = 0;
@@ -1151,7 +1155,7 @@ fn print_help() {
          \x20 mich-cdrive-clean --apply --imdb     (legacy no-op — IMDb caches now auto-clean after 2 days)\n\
          \x20 mich-cdrive-clean --apply --recycle  also empty the C: Recycle Bin\n\
          \x20 mich-cdrive-clean --apply --apps     also purge regenerable app data (Zoom ASR model)\n\
-         \x20 mich-cdrive-clean --apply --compress LZX-compress cold program dirs (~14 GB)\n\
+         \x20 mich-cdrive-clean --apply --compress NTFS LZX on program/tool dirs, safe file types only, never .sys (pure Rust driver of compact.exe; undo: compact /u)\n\
          \x20 mich-cdrive-clean --apply --reloc    junction-relocate cold dirs to F: (~20 GB)\n\
          \x20 mich-cdrive-clean --tips             only show big optional wins (needing YOUR decision)\n\
          \x20 mich-cdrive-clean --help             this help\n\
@@ -1184,12 +1188,12 @@ fn real_main() {
     // opt out with --no-recycle / --no-apps. DISM stays opt-in (--deep).
     // DISM StartComponentCleanup is slow (5-20 min): opt-in only via --deep.
     let deep = args.iter().any(|a| a == "--deep");
+    let compress = args.iter().any(|a| a == "--compress");
     let imdb = args.iter().any(|a| a == "--imdb");
     let recycle = args.iter().any(|a| a == "--recycle")
         || (apply && !args.iter().any(|a| a == "--no-recycle"));
     let appsx = args.iter().any(|a| a == "--apps")
         || (apply && !args.iter().any(|a| a == "--no-apps"));
-    let do_compress = args.iter().any(|a| a == "--compress");
     let do_reloc = args.iter().any(|a| a == "--reloc");
     let temp_paths: Option<String> = args
         .iter()
@@ -2247,6 +2251,10 @@ fn real_main() {
         }
     }
 
+    if compress && apply {
+        rules_generic::run_compress(&user, &local, &pd);
+    }
+
     if deep && apply {
         println!("\n--deep: running DISM StartComponentCleanup (this can take 5-20 min)...");
         let st = Command::new("C:\\Windows\\System32\\Dism.exe")
@@ -2268,25 +2276,6 @@ fn real_main() {
             .args(["-NoProfile", "-Command", cap])
             .status()
             .map(|s| println!("shadow-cap exit: {}", s.code().unwrap_or(-1)));
-    }
-
-    if do_compress && apply {
-        println!("\n--compress: running LZX compression on cold program dirs (this can take 10-30 min)...");
-        let compress_script = include_str!("compress.ps1");
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", compress_script])
-            .output();
-        match out {
-            Ok(o) => {
-                if o.status.success() {
-                    println!("compress: OK");
-                } else {
-                    println!("compress: exit {}", o.status.code().unwrap_or(-1));
-                    println!("{}", String::from_utf8_lossy(&o.stderr));
-                }
-            }
-            Err(e) => println!("compress failed to launch: {e}"),
-        }
     }
 
     if do_reloc && apply {

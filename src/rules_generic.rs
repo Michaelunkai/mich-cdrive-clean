@@ -340,6 +340,133 @@ pub fn add_v113(rules: &mut Vec<Rule>, env: &Env) {
         }),
     });
 
+    // Stray hiberfil.sys: hibernation is OFF in the registry but the file exists (an 18.7 GB
+    // one appeared on 2026-12-10, created by a third-party repair tool). `powercfg /h off`
+    // keeps hibernation off and makes Windows delete the file. Never runs when HibernateEnabled=1.
+    rules.push(Rule {
+        name: "g-hiberfil-guard".into(),
+        desc: "C:\\hiberfil.sys while hibernation is disabled -> powercfg /h off removes it".to_string(),
+        run: Box::new(|ctx, st| {
+            let hf = Path::new("C:\\hiberfil.sys");
+            let Some(md) = crate::file_meta(hf) else { return };
+            let q = std::process::Command::new("C:\\Windows\\System32\\reg.exe")
+                .args(["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power", "/v", "HibernateEnabled"])
+                .output();
+            let off = q
+                .map(|o| hibernate_disabled(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or(false);
+            if !off {
+                st.prot += md.len();
+                return;
+            }
+            st.matched += md.len();
+            if !ctx.apply {
+                st.freed += md.len();
+                st.n_freed += 1;
+                return;
+            }
+            let _ = std::process::Command::new("C:\\Windows\\System32\\powercfg.exe")
+                .args(["/h", "off"])
+                .output();
+            if hf.exists() {
+                st.locked += md.len();
+                st.n_locked += 1;
+            } else {
+                st.freed += md.len();
+                st.n_freed += 1;
+            }
+        }),
+    });
+
+    // Test-harness output dirs "test-data-<timestamp>" (896 MB found dumped into System32 by a
+    // test run whose cwd was System32). Exact name shape only; idle > 7d.
+    let troots = vec![
+        PathBuf::from("C:\\Windows\\System32"),
+        PathBuf::from("C:\\Windows"),
+        PathBuf::from("C:\\"),
+        PathBuf::from("C:\\Temp"),
+        u.clone(),
+    ];
+    rules.push(Rule {
+        name: "g-test-data-dirs".into(),
+        desc: "test-data-<timestamp> test-harness output dirs idle > 7d (System32, C:\\, C:\\Temp, home)".to_string(),
+        run: Box::new(move |ctx, st| {
+            for r in &troots {
+                idle_child_dirs(ctx, st, r, &|n| is_test_data_name(n), 7, 0);
+            }
+        }),
+    });
+
+    // Crash reports and browser telemetry: Saved\Crashes, sentry, Crashpad\reports|completed
+    // dirs and *.pma BrowserMetrics files, > 14d (never saves: only these exact dir names).
+    let croots = vec![l.clone(), env.roaming.clone(), u.join("AppData\\LocalLow"), u.join("Documents\\My Games")];
+    rules.push(Rule {
+        name: "g-crash-telemetry".into(),
+        desc: "Saved\\Crashes, sentry, Crashpad reports, BrowserMetrics *.pma > 14d".to_string(),
+        run: Box::new(move |ctx, st| {
+            for r in &croots {
+                let mut stack = vec![(r.clone(), 0u32)];
+                while let Some((d, depth)) = stack.pop() {
+                    if excluded_logs(&d) && !d.to_string_lossy().to_lowercase().contains("\\user data") {
+                        continue;
+                    }
+                    let Ok(rd) = fs::read_dir(&d) else { continue };
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let Some(md) = crate::file_meta(&p) else { continue };
+                        if crate::is_reparse(&md) {
+                            continue;
+                        }
+                        let n = ent.file_name().to_string_lossy().to_lowercase();
+                        if md.is_dir() {
+                            let parent = d.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                            let crashy = (n == "crashes" && parent == "saved")
+                                || n == "sentry"
+                                || ((n == "reports" || n == "completed") && parent == "crashpad")
+                                || n == "browsermetrics";
+                            if crashy {
+                                for e in crate::collect(&p) {
+                                    crate::delete_file(ctx, &e, 14, st, None);
+                                }
+                                crate::prune_dirs(ctx, &p);
+                            } else if depth < 5 {
+                                stack.push((p, depth + 1));
+                            }
+                        } else if n.ends_with(".pma") {
+                            let e = crate::Entry { path: p, size: md.len(), mtime: crate::mtime_of(&md) };
+                            crate::delete_file(ctx, &e, 14, st, None);
+                        }
+                    }
+                }
+            }
+        }),
+    });
+
+    // Renamed-aside app installs (e.g. AppData\Local\AnthropicClaude.broken from a repair):
+    // dirs named <x>.broken / <x>.old / <x>.bak-* whose live sibling <x> exists, idle > 7d.
+    let aside_roots = vec![l.clone(), env.roaming.clone(), l.join("Programs")];
+    rules.push(Rule {
+        name: "g-aside-installs".into(),
+        desc: "AppData <app>.broken / .old / .bak-* renamed-aside app dirs idle > 7d (live <app> must exist)".to_string(),
+        run: Box::new(move |ctx, st| {
+            for r in &aside_roots {
+                let r2 = r.clone();
+                idle_child_dirs(
+                    ctx,
+                    st,
+                    r,
+                    &move |n| {
+                        aside_original(n)
+                            .map(|o| is_real_dir(&r2.join(o)))
+                            .unwrap_or(false)
+                    },
+                    7,
+                    0,
+                );
+            }
+        }),
+    });
+
     // Hand-made backup copies of scripts/configs (profile.ps1.bak-xyz, *.broken-*, *.before-*):
     // only when the original still exists; newest 3 copies per original kept; > 7d.
     let bdirs: Vec<(PathBuf, u32)> = vec![
@@ -465,6 +592,100 @@ pub fn backup_original(n: &str) -> Option<String> {
     None
 }
 
+/// File types LZX-compressed by --compress. Never .sys (boot drivers must stay readable
+/// before the NTFS decompressor is up), never media/archives (already compressed).
+pub const COMPRESS_TYPES: &[&str] = &[
+    "*.exe", "*.dll", "*.pak", "*.asar", "*.node", "*.js", "*.mjs", "*.cjs", "*.json", "*.map",
+    "*.pdb", "*.xml", "*.txt", "*.md", "*.html", "*.css", "*.py", "*.pyd", "*.pyc", "*.ts",
+    "*.tsx", "*.dat", "*.bin", "*.qml", "*.ttf", "*.otf", "*.lib", "*.a", "*.h", "*.jar",
+    "*.wasm", "*.mui", "*.cfg", "*.ini", "*.ps1", "*.so",
+];
+
+/// Folders compressed by --compress (transparent NTFS LZX; nothing deleted; `compact /u` undoes).
+/// Excluded on purpose: Windows, WindowsApps, Package Cache, Defender, Docker/WSL disks,
+/// databases and browser profiles (written constantly), games (heavy I/O, on other drives).
+pub fn compress_targets(user: &Path, local: &Path, pd: &Path) -> Vec<PathBuf> {
+    let mut v = vec![
+        PathBuf::from("C:\\Program Files"),
+        PathBuf::from("C:\\Program Files (x86)"),
+        local.join("Programs"),
+        local.join("AnthropicClaude"),
+        local.join("CodexVersions"),
+        local.join("Microsoft\\dotnet10"),
+        pd.join("chocolatey"),
+        pd.join("mingw64"),
+        pd.join("NVIDIA Corporation"),
+        pd.join("Lian-Li"),
+        pd.join("Corsair"),
+    ];
+    for d in [".codex", ".omo", ".t3", ".zcode", ".serena", ".local", ".bun", ".dotnet", ".xkcode"] {
+        v.push(user.join(d));
+    }
+    v
+}
+
+/// Run compact.exe on each target (skips reparse points and in-use files by itself).
+pub fn run_compress(user: &Path, local: &Path, pd: &Path) {
+    let free0 = crate::free_bytes_c();
+    println!("\n--compress: NTFS LZX on program/tool dirs (nothing deleted; undo with compact /u)...");
+    for d in compress_targets(user, local, pd) {
+        if !is_real_dir(&d) {
+            continue;
+        }
+        let s = d.to_string_lossy().to_lowercase();
+        if ["windowsapps", "windows defender", "package cache", "\\wsl", "docker"].iter().any(|x| s.contains(x)) {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        let mut args: Vec<String> = vec!["/c".into(), format!("/s:{}", d.display()), "/i".into(), "/q".into(), "/exe:lzx".into()];
+        args.extend(COMPRESS_TYPES.iter().map(|x| x.to_string()));
+        let st = std::process::Command::new("C:\\Windows\\System32\\compact.exe")
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        eprintln!(
+            "  compressed {:<60} {:>6.1}s  (C: free now {})",
+            d.display(),
+            t0.elapsed().as_secs_f64(),
+            crate::gb(crate::free_bytes_c())
+        );
+        let _ = st;
+    }
+    let free1 = crate::free_bytes_c();
+    println!("--compress gained {}", crate::gb(free1.saturating_sub(free0)));
+}
+
+/// Parse `reg query ... /v HibernateEnabled` output: true only for an explicit 0x0.
+pub fn hibernate_disabled(out: &str) -> bool {
+    out.lines()
+        .find(|l| l.contains("HibernateEnabled") && l.contains("REG_DWORD"))
+        .and_then(|l| l.split_whitespace().last())
+        .map(|v| v.eq_ignore_ascii_case("0x0"))
+        .unwrap_or(false)
+}
+
+/// "test-data-20261201004042357" (lowercase) -> true; needs >= 12 trailing digits.
+pub fn is_test_data_name(n: &str) -> bool {
+    n.strip_prefix("test-data-")
+        .map(|d| d.len() >= 12 && d.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+/// "anthropicclaude.broken" -> "anthropicclaude"; "foo.old" -> "foo"; "foo.bak-1208" -> "foo".
+pub fn aside_original(n: &str) -> Option<&str> {
+    for tag in [".broken", ".old", ".bak-", ".bak"] {
+        if let Some(i) = n.rfind(tag) {
+            let rest = &n[i + tag.len()..];
+            let ok = rest.is_empty() || (tag.ends_with('-') || rest.starts_with(['-', '_', '.'])) || rest.chars().all(|c| c.is_ascii_digit());
+            if i > 0 && ok {
+                return Some(&n[..i]);
+            }
+        }
+    }
+    None
+}
+
 /// Trees never walked by g-app-logs (live DBs that use *.log as journals, VCS, saves).
 fn excluded_logs(p: &Path) -> bool {
     let s = p.to_string_lossy().to_lowercase();
@@ -509,6 +730,34 @@ mod tests {
         assert_eq!(parse_ver("v8"), None);
         assert_eq!(parse_ver("1.2abc"), None);
         assert!(parse_ver("2.1.9") < parse_ver("2.1.10")); // numeric, not lexical
+    }
+
+    #[test]
+    fn hibernate_parse() {
+        let off = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Power\r\n    HibernateEnabled    REG_DWORD    0x0\r\n";
+        let on = "    HibernateEnabled    REG_DWORD    0x1\r\n";
+        assert!(hibernate_disabled(off));
+        assert!(!hibernate_disabled(on));
+        assert!(!hibernate_disabled("ERROR: not found"));
+    }
+
+    #[test]
+    fn test_data_names() {
+        assert!(is_test_data_name("test-data-20261201004042357"));
+        assert!(!is_test_data_name("test-data"));
+        assert!(!is_test_data_name("test-data-final"));
+        assert!(!is_test_data_name("test-data-2026"));
+    }
+
+    #[test]
+    fn aside_names() {
+        assert_eq!(aside_original("anthropicclaude.broken"), Some("anthropicclaude"));
+        assert_eq!(aside_original("foo.old"), Some("foo"));
+        assert_eq!(aside_original("foo.bak-1208"), Some("foo"));
+        assert_eq!(aside_original("foo.broken-2"), Some("foo"));
+        assert_eq!(aside_original("oldschool"), None);
+        assert_eq!(aside_original("foo.older"), None);
+        assert_eq!(aside_original(".old"), None);
     }
 
     #[test]
