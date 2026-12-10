@@ -20,6 +20,7 @@
 //   * Age gates: some rules only delete files older than N days.
 
 mod rules_extra;
+mod rules_generic;
 
 use std::env;
 use std::ffi::c_void;
@@ -353,6 +354,7 @@ struct Stats {
     locked: u64,  // bytes skipped (in use / access denied)
     n_freed: u64,
     n_locked: u64,
+    ms: u64, // wall time of the rule
 }
 
 struct Ctx {
@@ -522,7 +524,7 @@ fn prune_dirs(ctx: &Ctx, root: &Path) {
 
 // ------------------------------------------------------------------ rules --
 
-type RuleRun = dyn Fn(&Ctx, &mut Stats);
+type RuleRun = dyn Fn(&Ctx, &mut Stats) + Send + Sync;
 
 struct Rule {
     name: String,
@@ -587,6 +589,18 @@ fn name_dirs_rule(
     pattern: &'static str,
     min_age_days: u64,
 ) -> Rule {
+    name_dirs_rule_d(name, desc, root, pattern, min_age_days, 10)
+}
+
+/// Same as name_dirs_rule, searching only `max_depth` levels below root (0 = direct children).
+fn name_dirs_rule_d(
+    name: &str,
+    desc: &'static str,
+    root: PathBuf,
+    pattern: &'static str,
+    min_age_days: u64,
+    max_depth: u32,
+) -> Rule {
     Rule {
         name: name.to_string(),
         desc: desc.to_string(),
@@ -595,8 +609,8 @@ fn name_dirs_rule(
                 return;
             }
             let mut targets: Vec<PathBuf> = Vec::new();
-            fn find(root: &Path, pat: &str, out: &mut Vec<PathBuf>, depth: u32) {
-                if depth > 10 {
+            fn find(root: &Path, pat: &str, out: &mut Vec<PathBuf>, depth: u32, max: u32) {
+                if depth > max {
                     return;
                 }
                 if let Ok(rd) = fs::read_dir(root) {
@@ -614,13 +628,15 @@ fn name_dirs_rule(
                                 if wild_match(pat, &n) {
                                     out.push(p.clone());
                                 }
-                                find(&p, pat, out, depth + 1);
+                                if depth < max && !wild_match(pat, &n) {
+                                    find(&p, pat, out, depth + 1, max);
+                                }
                             }
                         }
                     }
                 }
             }
-            find(&root, pattern, &mut targets, 0);
+            find(&root, pattern, &mut targets, 0, max_depth);
             for t in targets {
                 for e in collect(&t) {
                     delete_file(ctx, &e, min_age_days, st, None);
@@ -1047,13 +1063,90 @@ fn recycle_bin_rule() -> Rule {
 
 // ------------------------------------------------------------------- main --
 
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// PowerShell -EncodedCommand payload: base64 of UTF-16LE.
+fn ps_encode(cmd: &str) -> String {
+    let bytes: Vec<u8> = cmd.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    b64(&bytes)
+}
+
+/// Relaunch this exe elevated (UAC) with the same args + --elevated; its output is
+/// teed to a log that is printed here. Some(exit code) if it ran, None if declined.
+fn relaunch_elevated(args: &[String]) -> Option<i32> {
+    let exe = env::current_exe().ok()?;
+    let log = env::temp_dir().join(format!("mich-cdrive-clean-elevated-{}.log", now_secs()));
+    let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let argl: Vec<String> = args.iter().map(|a| q(a)).collect();
+    let inner = format!(
+        "& {} {} '--elevated' *>&1 | Tee-Object -FilePath {}; exit $LASTEXITCODE",
+        q(&exe.to_string_lossy()),
+        argl.join(" "),
+        q(&log.to_string_lossy())
+    );
+    // 1223 = ERROR_CANCELLED: UAC declined / could not elevate.
+    let outer = format!(
+        "try {{ $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Minimized -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}' -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 1223 }}",
+        ps_encode(&inner)
+    );
+    println!("--apply: not elevated -> requesting admin (UAC) for system-level cleanup...");
+    let code = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &outer])
+        .status()
+        .ok()?
+        .code()
+        .unwrap_or(1);
+    if code == 1223 {
+        return None;
+    }
+    // The elevated run happened: never fall back to a second, unelevated run.
+    match fs::read(&log) {
+        Ok(bytes) => print!("{}", decode_log(&bytes)),
+        Err(_) => println!("(elevated run finished; its log {} was not found)", log.display()),
+    }
+    let _ = fs::remove_file(&log);
+    Some(code)
+}
+
+/// Tee-Object in Windows PowerShell writes UTF-16LE with BOM; accept that or UTF-8.
+fn decode_log(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8_lossy(b).into_owned()
+    }
+}
+
 fn print_help() {
     println!(
-        "mich-cdrive-clean v1.9.0 — safe, aggressive, repeatable C: drive cleaner\n\
+        "mich-cdrive-clean v1.10.0 — safe, aggressive, repeatable C: drive cleaner\n\
          \n\
          USAGE:\n\
          \x20 mich-cdrive-clean                    dry run (reports what WOULD be freed — default, always safe)\n\
-         \x20 mich-cdrive-clean --apply            actually delete everything eligible\n\
+         \x20 mich-cdrive-clean --apply            delete everything eligible + Recycle Bin + app data (no DISM)\n\
+         \x20 mich-cdrive-clean --apply --no-recycle|--no-apps   skip that part\n\
+         \x20 mich-cdrive-clean --apply --no-elevate   don't self-elevate via UAC\n\
          \x20 mich-cdrive-clean --apply --deep     also run DISM StartComponentCleanup (WinSxS, 5-20 min)\n\
          \x20 mich-cdrive-clean --apply --imdb     (legacy no-op — IMDb caches now auto-clean after 2 days)\n\
          \x20 mich-cdrive-clean --apply --recycle  also empty the C: Recycle Bin\n\
@@ -1087,10 +1180,15 @@ fn main() {
 fn real_main() {
     let args: Vec<String> = env::args().collect();
     let apply = args.iter().any(|a| a == "--apply");
+    // v1.10.0: --apply now includes Recycle Bin and regenerable app data by default;
+    // opt out with --no-recycle / --no-apps. DISM stays opt-in (--deep).
+    // DISM StartComponentCleanup is slow (5-20 min): opt-in only via --deep.
     let deep = args.iter().any(|a| a == "--deep");
     let imdb = args.iter().any(|a| a == "--imdb");
-    let recycle = args.iter().any(|a| a == "--recycle");
-    let appsx = args.iter().any(|a| a == "--apps");
+    let recycle = args.iter().any(|a| a == "--recycle")
+        || (apply && !args.iter().any(|a| a == "--no-recycle"));
+    let appsx = args.iter().any(|a| a == "--apps")
+        || (apply && !args.iter().any(|a| a == "--no-apps"));
     let do_compress = args.iter().any(|a| a == "--compress");
     let do_reloc = args.iter().any(|a| a == "--reloc");
     let temp_paths: Option<String> = args
@@ -1101,6 +1199,16 @@ fn real_main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
+    }
+
+    // v1.10.0: --apply needs admin for DISM, shadow-storage cap, DO policy and
+    // pagefile settings. Not elevated -> relaunch self via UAC, mirror its output
+    // here, exit with its code. UAC declined -> continue unelevated.
+    if apply && !is_admin() && !args.iter().any(|a| a == "--elevated" || a == "--no-elevate") {
+        if let Some(code) = relaunch_elevated(&args[1..]) {
+            std::process::exit(code);
+        }
+        println!("UAC declined or failed: continuing without admin (DISM/settings steps will be skipped).");
     }
 
     let user = envp("USERPROFILE");
@@ -1235,25 +1343,28 @@ fn real_main() {
         windir.join("LiveKernelReports"),
         0,
     ));
-    rules.push(name_dirs_rule(
+    rules.push(name_dirs_rule_d(
         "win-catroot2-baks",
         "catroot2.bak-* repair backups",
         windir.join("System32"),
         "catroot2.bak-*",
         0,
+        0,
     ));
-    rules.push(name_dirs_rule(
+    rules.push(name_dirs_rule_d(
         "win-catroot2-old",
         "catroot2.old repair leftover",
         windir.join("System32"),
         "catroot2.old*",
         0,
+        0,
     ));
-    rules.push(name_dirs_rule(
+    rules.push(name_dirs_rule_d(
         "win-sd-old",
         "SoftwareDistribution.old_* update-repair leftovers (live dir untouched)",
         windir.clone(),
         "SoftwareDistribution.old*",
+        0,
         0,
     ));
     rules.push(tree_rule(
@@ -1992,6 +2103,15 @@ fn real_main() {
             windir: windir.clone(),
         },
     );
+    rules_generic::add(
+        &mut rules,
+        &rules_generic::Env {
+            user: user.clone(),
+            local: local.clone(),
+            roaming: roaming.clone(),
+            pd: pd.clone(),
+        },
+    );
     // v1.9.0 --only=a,b : run only rules whose name contains any listed substring
     if let Some(list) = args.iter().find_map(|a| a.strip_prefix("--only=")) {
         let pats: Vec<String> = list
@@ -2011,9 +2131,84 @@ fn real_main() {
         "{:<30} {:>12} {:>12} {:>12} {:>8}",
         "RULE", "ELIGIBLE", "FREED", "SKIPPED", "FILES"
     );
-    for r in &rules {
-        let mut st = Stats::default();
-        (r.run)(&ctx, &mut st);
+    // v1.12.0: rules run on a worker pool (all cores) with live progress on stderr;
+    // the table is still printed in rule order once all workers finish.
+    let results: Vec<Stats> = {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let n = rules.len();
+        let next = AtomicUsize::new(0);
+        let workers = thread::available_parallelism()
+            .map(|x| x.get())
+            .unwrap_or(4)
+            .clamp(2, 16);
+        let t0 = std::time::Instant::now();
+        let mut out: Vec<Option<Stats>> = (0..n).map(|_| None).collect();
+        thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<(usize, Stats)>();
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let (rules, ctx, next) = (&rules, &ctx, &next);
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= n {
+                        break;
+                    }
+                    let mut st = Stats::default();
+                    let r = &rules[i];
+                    let rt = std::time::Instant::now();
+                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (r.run)(ctx, &mut st)
+                    }));
+                    if ok.is_err() {
+                        st = Stats::default();
+                    }
+                    st.ms = rt.elapsed().as_millis() as u64;
+                    let _ = tx.send((i, st));
+                });
+            }
+            drop(tx);
+            let mut done = 0usize;
+            let mut freed = 0u64;
+            for (i, st) in rx {
+                done += 1;
+                freed += st.freed;
+                eprint!(
+                    "\r[{:>3}/{:<3}] {:>5.1}s  {:>10} {}  {:<34}",
+                    done,
+                    n,
+                    t0.elapsed().as_secs_f64(),
+                    gb(freed),
+                    if apply { "freed" } else { "found" },
+                    rules[i].name
+                );
+                let _ = std::io::stderr().flush();
+                out[i] = Some(st);
+            }
+            eprintln!();
+        });
+        let v: Vec<Stats> = out.into_iter().map(|o| o.unwrap_or_default()).collect();
+        let mut slow: Vec<(u64, &str)> = v
+            .iter()
+            .zip(rules.iter())
+            .map(|(s, r)| (s.ms, r.name.as_str()))
+            .collect();
+        slow.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let top: Vec<String> = slow
+            .iter()
+            .take(5)
+            .map(|(ms, n)| format!("{n} {:.1}s", *ms as f64 / 1000.0))
+            .collect();
+        eprintln!(
+            "{} rules in {:.1}s on {} workers; slowest: {}",
+            n,
+            t0.elapsed().as_secs_f64(),
+            workers,
+            top.join(", ")
+        );
+        v
+    };
+    for (r, st) in rules.iter().zip(results) {
         let skipped = st.young + st.prot + st.locked;
         if st.matched > 0 || st.locked > 0 || st.young > 0 || st.prot > 0 {
             println!(
@@ -2060,6 +2255,7 @@ fn real_main() {
                 "/Online",
                 "/Cleanup-Image",
                 "/StartComponentCleanup",
+                "/ResetBase",
                 "/NoRestart",
             ])
             .status();
@@ -2223,6 +2419,17 @@ mod tests {
             .unwrap();
         let _ = fs::remove_dir_all(&base);
         assert_eq!(v2.len(), 2);
+    }
+
+    #[test]
+    fn ps_encoding() {
+        assert_eq!(b64(b"Man"), "TWFu");
+        assert_eq!(b64(b"Ma"), "TWE=");
+        assert_eq!(b64(b"M"), "TQ==");
+        assert_eq!(ps_encode("ls"), "bABzAA==");
+        assert_eq!(decode_log(&[0xFF, 0xFE, b'O', 0, b'K', 0]), "OK");
+        assert_eq!(decode_log(&[0xEF, 0xBB, 0xBF, b'O', b'K']), "OK");
+        assert_eq!(decode_log(b"OK"), "OK");
     }
 
     #[test]

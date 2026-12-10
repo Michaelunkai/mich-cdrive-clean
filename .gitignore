@@ -1,3 +1,9 @@
 target/
 reports/
 *.log
+
+*.bak*
+.multiagents/
+.serena/
+.mcp.json
+FINAL_VERIFICATION_*.txt

@@ -11,7 +11,7 @@
 // swept by the temp-c-temp rule in main.rs.
 
 use crate::{
-    files_rule, keep_newest_files, name_dirs_rule, tree_rule, Rule,
+    files_rule, keep_newest_dirs, keep_newest_files, name_dirs_rule, tree_rule, Rule,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -181,11 +181,43 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
         ("x-pwb2", u.join(".cache\\ms-playwright")),
         ("x-zc", u.join(".zcode")),
     ];
+    // v1.12.0: ONE walk per root matching all six cache names (was 6 walks each).
     for (nm, root) in cache_roots {
-        for cn in ["Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache", "ShaderCache"] {
-            let n = format!("{}-{}", nm, cn.to_lowercase().replace(' ', ""));
-            rules.push(name_dirs_rule(&n, "Chromium/Electron cache dirs > 2d (logins untouched)", root.clone(), cn, 2));
-        }
+        rules.push(Rule {
+            name: format!("{nm}-enginecaches"),
+            desc: "Chromium/Electron Code/GPU/Dawn/Shader cache dirs > 2d (logins untouched)".to_string(),
+            run: Box::new(move |ctx, st| {
+                const NAMES: [&str; 6] = ["code cache", "gpucache", "dawngraphitecache", "dawnwebgpucache", "grshadercache", "shadercache"];
+                const SKIP: [&str; 5] = ["node_modules", "site-packages", ".git", "__pycache__", "lib"];
+                let mut stack = vec![(root.clone(), 0u32)];
+                let mut hits = Vec::new();
+                while let Some((d, depth)) = stack.pop() {
+                    let Ok(rd) = fs::read_dir(&d) else { continue };
+                    for ent in rd.flatten() {
+                        let Ok(ft) = ent.file_type() else { continue };
+                        if !ft.is_dir() || ft.is_symlink() {
+                            continue;
+                        }
+                        let p = ent.path();
+                        if crate::file_meta(&p).map(|m| crate::is_reparse(&m)).unwrap_or(true) {
+                            continue;
+                        }
+                        let n = ent.file_name().to_string_lossy().to_lowercase();
+                        if NAMES.contains(&n.as_str()) {
+                            hits.push(p);
+                        } else if depth < 10 && !SKIP.contains(&n.as_str()) {
+                            stack.push((p, depth + 1));
+                        }
+                    }
+                }
+                for t in hits {
+                    for e in crate::collect(&t) {
+                        crate::delete_file(ctx, &e, 2, st, None);
+                    }
+                    crate::prune_dirs(ctx, &t);
+                }
+            }),
+        });
     }
     rules.push(tree_rule("x-claude-filehist", "~/.claude/file-history edit snapshots > 3d", u.join(".claude\\file-history"), 3));
     rules.push(tree_rule("x-claude-shellsnap", "~/.claude/shell-snapshots > 3d", u.join(".claude\\shell-snapshots"), 3));
@@ -275,6 +307,37 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
     rules.push(files_rule("x-scratchpad-db-shm", "Users\\Admin\\_scratchpad *.db-shm copies > 7d", u.join("_scratchpad"), "*.db-shm", 7));
     rules.push(files_rule("x-scratchpad-sqlite", "Users\\Admin\\_scratchpad *.sqlite copies > 7d", u.join("_scratchpad"), "*.sqlite", 7));
     rules.push(tree_rule("x-user-tmp","~/tmp scratch > 7d", u.join("tmp"), 7));
+
+    // v1.11.0 (deep C: scan 2026-12-10): NVIDIA App OTA update payloads (downloaded setup +
+    // extracted copy, ~0.9 GB; re-downloaded on next update check).
+    rules.push(tree_rule("x-nvapp-ota", "NVIDIA App UpdateFramework ota-artifacts\\nvapp payloads > 1d", env.pd.join("NVIDIA Corporation\\NVIDIA App\\UpdateFramework\\ota-artifacts\\nvapp"), 1));
+    // Visual Studio installer package payload cache (re-downloaded on modify/repair).
+    // Metadata dirs (_Instances, _Channels, _bootstrapper ...) are kept.
+    rules.push(Rule {
+        name: "x-vs-pkgcache".into(),
+        desc: "VisualStudio\\Packages payload cache > 7d (_* metadata kept)".to_string(),
+        run: Box::new({
+            let root = env.pd.join("Microsoft\\VisualStudio\\Packages");
+            move |ctx, st| {
+                let Ok(rd) = fs::read_dir(&root) else { return };
+                for ent in rd.flatten() {
+                    let n = ent.file_name().to_string_lossy().to_string();
+                    if n.starts_with('_') {
+                        continue;
+                    }
+                    let p = ent.path();
+                    let is_dir = crate::file_meta(&p).map(|m| m.is_dir() && !crate::is_reparse(&m)).unwrap_or(false);
+                    if !is_dir {
+                        continue;
+                    }
+                    for e in crate::collect(&p) {
+                        crate::delete_file(ctx, &e, 7, st, None);
+                    }
+                    crate::prune_dirs(ctx, &p);
+                }
+            }
+        }),
+    });
     rules.push(tree_rule("x-wer-reportqueue", "WER ReportQueue > 7d", env.pd.join("Microsoft\\Windows\\WER\\ReportQueue"), 7));
     rules.push(tree_rule("x-wer-reportarch", "WER ReportArch. > 7d", env.pd.join(concat!("Microsoft\\Windows\\WER\\ReportArch", "ive")), 7));
     rules.push(files_rule("x-asslatest-launchhist","AssLatestGameBackup launch-history.jsonl > 7d", l.join("AssLatestGameBackup"), "launch-history.jsonl", 7));
@@ -337,6 +400,17 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
         }),
     });
 
+    // v1.10.0: items found in the C: size listing (aaa.txt) - build outputs, stale app
+    // version dirs, leftover installer caches. All age-gated or keep-newest.
+    rules.push(tree_rule("x-nativebuild", "C:\\Temp\\claude\\nativebuild build output > 3d", PathBuf::from("C:\\Temp\\claude\\nativebuild"), 3));
+    rules.push(tree_rule("x-h44out", "~/h44out build output > 3d", u.join("h44out"), 3));
+    rules.push(tree_rule("x-h16out", "~/h16/out build output > 3d", u.join("h16\\out"), 3));
+    rules.push(tree_rule("x-npm-locked-old", "Roaming npm.locked-old leftover > 7d", env.roaming.join("npm.locked-old"), 7));
+    rules.push(tree_rule("x-driverforge-msicache", "ProgramData DriverForge msi-cache > 14d", env.pd.join("DriverForge\\msi-cache"), 14));
+    rules.push(keep_newest_dirs("x-codex-versions", "CodexVersions: keep 2 newest", l.join("CodexVersions"), "", 2));
+    rules.push(keep_newest_dirs("x-anthropicclaude-apps", "AnthropicClaude app-*: keep 2 newest", l.join("AnthropicClaude"), "app-", 2));
+    rules.push(keep_newest_dirs("x-wand-apps", "Wand app-*: keep 2 newest", l.join("Wand"), "app-", 2));
+
     // rustup offline HTML docs (regenerable: `rustup component add rust-docs`)
     let tc = u.join(".rustup\\toolchains");
     if let Ok(rd) = fs::read_dir(&tc) {
@@ -386,7 +460,7 @@ mod tests {
         };
         let mut v: Vec<Rule> = Vec::new();
         add(&mut v, &env);
-        for want in ["x-npm-cacache", "x-def-mpcache", "x-googleupdater-crx", "x-ctx-test", "x-openmausbot-upd", "x-wer-reportqueue", "x-wer-reportarch"] {
+        for want in ["x-npm-cacache", "x-def-mpcache", "x-googleupdater-crx", "x-ctx-test", "x-openmausbot-upd", "x-wer-reportqueue", "x-wer-reportarch", "x-nativebuild", "x-h44out", "x-h16out", "x-codex-versions", "x-anthropicclaude-apps", "x-nvapp-ota", "x-vs-pkgcache"] {
             assert!(v.iter().any(|r| r.name == want), "missing rule {want}");
         }
     }
