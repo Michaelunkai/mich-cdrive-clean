@@ -2103,15 +2103,14 @@ fn real_main() {
             windir: windir.clone(),
         },
     );
-    rules_generic::add(
-        &mut rules,
-        &rules_generic::Env {
-            user: user.clone(),
-            local: local.clone(),
-            roaming: roaming.clone(),
-            pd: pd.clone(),
-        },
-    );
+    let genv = rules_generic::Env {
+        user: user.clone(),
+        local: local.clone(),
+        roaming: roaming.clone(),
+        pd: pd.clone(),
+    };
+    rules_generic::add(&mut rules, &genv);
+    rules_generic::add_v113(&mut rules, &genv);
     // v1.9.0 --only=a,b : run only rules whose name contains any listed substring
     if let Some(list) = args.iter().find_map(|a| a.strip_prefix("--only=")) {
         let pats: Vec<String> = list

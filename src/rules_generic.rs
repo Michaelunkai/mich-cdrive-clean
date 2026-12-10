@@ -193,6 +193,296 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
     });
 }
 
+/// Delete whole child dirs of `parent` (filtered by `pred` on lowercase name) that are
+/// idle > `idle_days`, keeping the `keep` newest (by newest file mtime). All-or-nothing:
+/// a dir with any held file is skipped whole. Junction children are never touched.
+fn idle_child_dirs(
+    ctx: &crate::Ctx,
+    st: &mut crate::Stats,
+    parent: &Path,
+    pred: &dyn Fn(&str) -> bool,
+    idle_days: u64,
+    keep: usize,
+) {
+    let Ok(rd) = fs::read_dir(parent) else { return };
+    let mut items: Vec<(u64, PathBuf, Vec<crate::Entry>)> = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let n = ent.file_name().to_string_lossy().to_lowercase();
+        if !pred(&n) || !is_real_dir(&p) {
+            continue;
+        }
+        let files = crate::collect(&p);
+        // newest FILE mtime (dir mtimes move when a cache subdir is pruned);
+        // empty dirs fall back to the dir's own mtime.
+        let newest = files
+            .iter()
+            .map(|e| e.mtime)
+            .max()
+            .unwrap_or_else(|| crate::file_meta(&p).map(|m| crate::mtime_of(&m)).unwrap_or(0));
+        items.push((newest, p, files));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    for (newest, p, files) in items.into_iter().skip(keep) {
+        let sz: u64 = files.iter().map(|e| e.size).sum();
+        if crate::is_protected(ctx, &p) {
+            st.prot += sz;
+            continue;
+        }
+        if ctx.now.saturating_sub(newest) < idle_days * 86400 {
+            st.young += sz;
+            continue;
+        }
+        if ctx.apply && crate::tree_in_use(&p) {
+            st.locked += sz;
+            continue;
+        }
+        if std::env::var_os("MICH_VERBOSE").is_some() {
+            eprintln!("  idle-dir -> {}", p.display());
+        }
+        for e in &files {
+            crate::delete_file(ctx, e, 0, st, None);
+        }
+        crate::prune_dirs(ctx, &p);
+    }
+}
+
+fn is_log_name(n: &str) -> bool {
+    if n.ends_with(".log") || n.ends_with(".etl") || n.ends_with(".log.old") || n.ends_with(".log.bak") {
+        return true;
+    }
+    // rotated: foo.log.1 / foo.log.2026-12-01
+    if let Some(i) = n.rfind(".log.") {
+        return n[i + 5..].chars().all(|c| c.is_ascii_digit() || c == '-' || c == '_');
+    }
+    false
+}
+
+/// v1.13.0 rules from the 25-agent deep scan (2026-12-10).
+pub fn add_v113(rules: &mut Vec<Rule>, env: &Env) {
+    let u = env.user.clone();
+    let l = env.local.clone();
+
+    // Playwright-MCP throwaway Chrome profiles (one per session; 600+ MB found).
+    let pw = l.join("ms-playwright-mcp");
+    rules.push(Rule {
+        name: "g-pwmcp-profiles".into(),
+        desc: "ms-playwright-mcp mcp-chrome-* session profiles idle > 3d (newest kept)".to_string(),
+        run: Box::new(move |ctx, st| {
+            idle_child_dirs(ctx, st, &pw, &|n| n.starts_with("mcp-chrome-"), 3, 1)
+        }),
+    });
+
+    // Gradle wrapper distributions: keep newest, older idle > 14d (re-downloaded on demand).
+    let gd = u.join(".gradle\\wrapper\\dists");
+    rules.push(Rule {
+        name: "g-gradle-dists".into(),
+        desc: "~/.gradle/wrapper/dists older gradle-* idle > 14d (newest kept)".to_string(),
+        run: Box::new(move |ctx, st| idle_child_dirs(ctx, st, &gd, &|n| n.starts_with("gradle-"), 14, 1)),
+    });
+
+    // Claude Code plugin cache: per plugin keep only the newest version dir.
+    let pc = u.join(".claude\\plugins\\cache");
+    rules.push(Rule {
+        name: "g-claude-plugin-versions".into(),
+        desc: "~/.claude/plugins/cache older plugin version dirs idle > 7d (newest kept)".to_string(),
+        run: Box::new(move |ctx, st| {
+            let Ok(mk) = fs::read_dir(&pc) else { return };
+            for m in mk.flatten() {
+                let Ok(pl) = fs::read_dir(m.path()) else { continue };
+                for p in pl.flatten() {
+                    if is_real_dir(&p.path()) {
+                        idle_child_dirs(ctx, st, &p.path(), &|_| true, 7, 1);
+                    }
+                }
+            }
+        }),
+    });
+
+    // Self-update leftovers: bun.exe.outdated etc.
+    let bins = vec![u.join(".bun\\bin"), u.join(".local\\bin"), env.roaming.join("npm")];
+    rules.push(Rule {
+        name: "g-outdated-bins".into(),
+        desc: "*.outdated / *.exe.old self-update leftovers in tool bin dirs > 1d".to_string(),
+        run: Box::new(move |ctx, st| {
+            for d in &bins {
+                let Ok(rd) = fs::read_dir(d) else { continue };
+                for ent in rd.flatten() {
+                    let n = ent.file_name().to_string_lossy().to_lowercase();
+                    if !(n.ends_with(".outdated") || n.ends_with(".exe.old")) {
+                        continue;
+                    }
+                    let p = ent.path();
+                    let Some(md) = crate::file_meta(&p) else { continue };
+                    if md.is_dir() || crate::is_reparse(&md) {
+                        continue;
+                    }
+                    let e = crate::Entry { path: p, size: md.len(), mtime: crate::mtime_of(&md) };
+                    crate::delete_file(ctx, &e, 1, st, None);
+                }
+            }
+        }),
+    });
+
+    rules.push(crate::tree_rule("g-npx-cache", "npm-cache\\_npx one-shot package installs > 7d", l.join("npm-cache\\_npx"), 7));
+    rules.push(crate::tree_rule("g-claude-skill-trash", "~/.claude/skills/.trash > 7d", u.join(".claude\\skills\\.trash"), 7));
+    rules.push(crate::tree_rule("g-claude-pwmcp", "~/.claude/.playwright-mcp snapshots/downloads > 3d", u.join(".claude\\.playwright-mcp"), 3));
+    rules.push(crate::tree_rule("g-serena-logs", "~/.serena/logs > 14d", u.join(".serena\\logs"), 14));
+    rules.push(crate::tree_rule("g-zcode-backup", "~/.zcode/backup > 30d", u.join(".zcode\\backup"), 30));
+
+    // Backup copies of tool config dirs (e.g. ~/.config/opencode.stub-bak-YYYYMMDD) idle > 7d.
+    let cfg = u.join(".config");
+    rules.push(Rule {
+        name: "g-config-bak-dirs".into(),
+        desc: "~/.config/*.stub-bak-* / *.bak-* backup dirs idle > 7d".to_string(),
+        run: Box::new(move |ctx, st| {
+            idle_child_dirs(ctx, st, &cfg, &|n| n.contains(".stub-bak-") || n.contains(".bak-"), 7, 0)
+        }),
+    });
+
+    // Hand-made backup copies of scripts/configs (profile.ps1.bak-xyz, *.broken-*, *.before-*):
+    // only when the original still exists; newest 3 copies per original kept; > 7d.
+    let bdirs: Vec<(PathBuf, u32)> = vec![
+        (u.join("Documents\\PowerShell"), 3),
+        (u.join("Documents\\WindowsPowerShell"), 3),
+        (u.join(".local\\bin"), 0),
+        (u.join(".zcode"), 3),
+        (u.join(".claude"), 2),
+        (u.join(".claude-mem"), 1),
+        (u.clone(), 0),
+        (env.roaming.join("Claude"), 0),
+    ];
+    rules.push(Rule {
+        name: "g-script-baks".into(),
+        desc: "*.bak / *.bak-* / *.broken* / *.before-* copies > 7d whose original exists (newest 3 kept)".to_string(),
+        run: Box::new(move |ctx, st| {
+            for (root, maxd) in &bdirs {
+                let mut stack = vec![(root.clone(), 0u32)];
+                while let Some((d, depth)) = stack.pop() {
+                    let ds = d.to_string_lossy().to_lowercase();
+                    if ["\\projects", "save", "node_modules", "\\.git", "\\plugins\\cache"].iter().any(|x| ds.contains(x)) {
+                        continue;
+                    }
+                    let Ok(rd) = fs::read_dir(&d) else { continue };
+                    let mut groups: std::collections::HashMap<String, Vec<crate::Entry>> = Default::default();
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let Some(md) = crate::file_meta(&p) else { continue };
+                        if crate::is_reparse(&md) {
+                            continue;
+                        }
+                        if md.is_dir() {
+                            if depth < *maxd {
+                                stack.push((p, depth + 1));
+                            }
+                            continue;
+                        }
+                        let n = ent.file_name().to_string_lossy().to_string();
+                        if let Some(orig) = backup_original(&n) {
+                            if d.join(&orig).exists() {
+                                groups.entry(orig.to_lowercase()).or_default().push(crate::Entry {
+                                    path: p,
+                                    size: md.len(),
+                                    mtime: crate::mtime_of(&md),
+                                });
+                            }
+                        }
+                    }
+                    for (_, mut v) in groups {
+                        v.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+                        for e in v.iter().skip(3) {
+                            crate::delete_file(ctx, e, 7, st, None);
+                        }
+                    }
+                }
+            }
+        }),
+    });
+
+    // Old logs anywhere in app data: *.log / *.log.N / *.etl > 14d (never user data).
+    let roots: Vec<PathBuf> = vec![
+        l.clone(),
+        env.roaming.clone(),
+        u.join("AppData\\LocalLow"),
+        env.pd.clone(),
+        u.join(".t3"),
+        u.join(".local\\share"),
+        u.join(".openmausbot"),
+        u.join(".omo"),
+        u.join(".codex"),
+        u.join(".zcode"),
+        PathBuf::from("C:\\Temp"),
+    ];
+    rules.push(Rule {
+        name: "g-app-logs".into(),
+        desc: "*.log / *.log.N / *.etl files > 14d under AppData, ProgramData, tool dirs".to_string(),
+        run: Box::new(move |ctx, st| {
+            for r in &roots {
+                let mut stack = vec![(r.clone(), 0u32)];
+                while let Some((d, depth)) = stack.pop() {
+                    if excluded_logs(&d) {
+                        continue;
+                    }
+                    let Ok(rd) = fs::read_dir(&d) else { continue };
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let Some(md) = crate::file_meta(&p) else { continue };
+                        if crate::is_reparse(&md) {
+                            continue;
+                        }
+                        if md.is_dir() {
+                            if depth < 7 {
+                                stack.push((p, depth + 1));
+                            }
+                            continue;
+                        }
+                        let n = ent.file_name().to_string_lossy().to_lowercase();
+                        if is_log_name(&n) {
+                            let e = crate::Entry { path: p, size: md.len(), mtime: crate::mtime_of(&md) };
+                            crate::delete_file(ctx, &e, 14, st, None);
+                        }
+                    }
+                }
+            }
+        }),
+    });
+}
+
+/// "x.ps1.bak-s2" -> "x.ps1"; "x.ps1.broken-crlf-1" -> "x.ps1"; "a.json.bak" -> "a.json";
+/// "p.ps1.before-fix" -> "p.ps1". None if not a backup-copy name.
+pub fn backup_original(n: &str) -> Option<String> {
+    let l = n.to_lowercase();
+    for tag in [".bak-", ".broken-", ".broken", ".before-", ".bak."] {
+        if let Some(i) = l.find(tag) {
+            if i > 0 {
+                return Some(n[..i].to_string());
+            }
+        }
+    }
+    if l.ends_with(".bak") && l.len() > 4 {
+        return Some(n[..n.len() - 4].to_string());
+    }
+    None
+}
+
+/// Trees never walked by g-app-logs (live DBs that use *.log as journals, VCS, saves).
+fn excluded_logs(p: &Path) -> bool {
+    let s = p.to_string_lossy().to_lowercase();
+    [
+        "\\.git", "node_modules", "\\packages\\", "saves", "save games", "\\microsoft\\windows defender",
+        "\\microsoft\\crypto", "\\microsoft\\search", "indexeddb", "local storage", "leveldb",
+        "\\user data\\", "\\profiles\\", "\\docker", "\\wsl", "\\plex media server\\plug-in support\\databases",
+        "\\temp\\claude", "\\windowsapps", "\\package cache",
+        // big trees with no logs worth walking (speed)
+        "npm-cache", "\\uv\\", "site-packages", "\\python", "\\pnpm", "\\.cache", "\\_cacache",
+        "\\ms-playwright", "\\chocolatey\\lib", "\\mingw", "\\nvidia\\ngx", "\\corsair\\cue5",
+        "\\dotnet", "\\npm\\node_modules", "\\deno", "\\codexversions", "\\toolchains",
+        "\\language_servers", "\\claude-code-sessions", "\\windows defender",
+    ]
+    .iter()
+    .any(|x| s.contains(x))
+}
+
 pub fn is_installer_name(n: &str) -> bool {
     let ext_pkg = [".msi", ".msp", ".msix", ".msixbundle", ".appx", ".appxbundle"];
     if ext_pkg.iter().any(|x| n.ends_with(x)) {
@@ -219,6 +509,50 @@ mod tests {
         assert_eq!(parse_ver("v8"), None);
         assert_eq!(parse_ver("1.2abc"), None);
         assert!(parse_ver("2.1.9") < parse_ver("2.1.10")); // numeric, not lexical
+    }
+
+    #[test]
+    fn backup_names() {
+        assert_eq!(backup_original("ol.ps1.bak-s2").as_deref(), Some("ol.ps1"));
+        assert_eq!(backup_original("profile.ps1.broken-crlf-20261112").as_deref(), Some("profile.ps1"));
+        assert_eq!(backup_original("a.json.bak").as_deref(), Some("a.json"));
+        assert_eq!(backup_original("p.ps1.before-fix").as_deref(), Some("p.ps1"));
+        assert_eq!(backup_original("notes.txt"), None);
+        assert_eq!(backup_original(".bak"), None);
+    }
+
+    #[test]
+    fn log_names() {
+        assert!(is_log_name("updater.log"));
+        assert!(is_log_name("app.log.1"));
+        assert!(is_log_name("app.log.2026-12-01"));
+        assert!(is_log_name("boot.etl"));
+        assert!(!is_log_name("catalog.json"));
+        assert!(!is_log_name("blog.html"));
+        assert!(!is_log_name("x.log.db"));
+        assert!(excluded_logs(Path::new("C:\\Users\\A\\AppData\\Local\\Google\\Chrome\\User Data\\Default")));
+        assert!(excluded_logs(Path::new("C:\\proj\\.git\\logs")));
+    }
+
+    #[test]
+    fn v113_rules_registered() {
+        let env = Env {
+            user: PathBuf::from("C:\\Users\\Nobody"),
+            local: PathBuf::from("C:\\Users\\Nobody\\AppData\\Local"),
+            roaming: PathBuf::from("C:\\Users\\Nobody\\AppData\\Roaming"),
+            pd: PathBuf::from("C:\\ProgramData"),
+        };
+        let mut v = Vec::new();
+        add(&mut v, &env);
+        add_v113(&mut v, &env);
+        for want in ["g-pwmcp-profiles", "g-gradle-dists", "g-claude-plugin-versions", "g-outdated-bins", "g-app-logs", "g-config-bak-dirs"] {
+            assert!(v.iter().any(|r| r.name == want), "missing {want}");
+        }
+        let mut n: Vec<&str> = v.iter().map(|r| r.name.as_str()).collect();
+        let len = n.len();
+        n.sort();
+        n.dedup();
+        assert_eq!(len, n.len());
     }
 
     #[test]
