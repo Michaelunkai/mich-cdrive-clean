@@ -1144,14 +1144,17 @@ fn decode_log(bytes: &[u8]) -> String {
 
 fn print_help() {
     println!(
-        "mich-cdrive-clean v1.10.0 — safe, aggressive, repeatable C: drive cleaner\n\
+        "mich-cdrive-clean v1.15.0 — safe, aggressive, repeatable C: drive cleaner\n\
          \n\
          USAGE:\n\
          \x20 mich-cdrive-clean                    dry run (reports what WOULD be freed — default, always safe)\n\
          \x20 mich-cdrive-clean --apply            delete everything eligible + Recycle Bin + app data (no DISM)\n\
          \x20 mich-cdrive-clean --apply --no-recycle|--no-apps   skip that part\n\
          \x20 mich-cdrive-clean --apply --no-elevate   don't self-elevate via UAC\n\
-         \x20 mich-cdrive-clean --apply --deep     also run DISM StartComponentCleanup (WinSxS, 5-20 min)\n\
+         \x20 mich-cdrive-clean --apply --deep     also run DISM StartComponentCleanup (WinSxS, 5-20 min; update rollback kept)\n\
+         \x20 mich-cdrive-clean --apply --deep --resetbase   ...plus /ResetBase (irreversible: installed updates can no longer be uninstalled)\n\
+         \x20 mich-cdrive-clean --apply --pagefile also delete swapfile.sys, try pagefile.sys, assert F: pagefile (OFF by default)\n\
+         \x20 mich-cdrive-clean --apply --compress-cold  NTFS XPRESS16K on cold data only (Corsair iCUE game-effect profiles, ~1.4 GB)\n\
          \x20 mich-cdrive-clean --apply --imdb     (legacy no-op — IMDb caches now auto-clean after 2 days)\n\
          \x20 mich-cdrive-clean --apply --recycle  also empty the C: Recycle Bin\n\
          \x20 mich-cdrive-clean --apply --apps     also purge regenerable app data (Zoom ASR model)\n\
@@ -1165,8 +1168,9 @@ fn print_help() {
          Safe to run as often as you like; it converges (second run frees ~nothing).\n\
          \n\
          v1.3.0: auto-retires qBittorrent torrents staging into C:\\qb-moved-sources\n\
-         (daemon marker protocol; E:/F: media libraries untouched) and verifies the\n\
-         1785 GB free-space target at the end of every --apply run.\n"
+         (daemon marker protocol; E:/F: media libraries untouched).\n\
+         v1.15.0: pagefile/swapfile never touched by default; every --apply reports C: total,\n\
+         the kept pagefile size and what everything else uses.\n"
     );
 }
 
@@ -1189,6 +1193,12 @@ fn real_main() {
     // DISM StartComponentCleanup is slow (5-20 min): opt-in only via --deep.
     let deep = args.iter().any(|a| a == "--deep");
     let compress = args.iter().any(|a| a == "--compress");
+    // v1.15.0: cold-data-only compression (XPRESS16K, files apps rarely read)
+    let compress_cold = compress || args.iter().any(|a| a == "--compress-cold");
+    // v1.15.0: pagefile/swapfile rules + PagingFiles assert are opt-in only
+    let pagefile_opt = args.iter().any(|a| a == "--pagefile");
+    // v1.15.0: --deep keeps update rollback unless --resetbase is also passed
+    let resetbase = args.iter().any(|a| a == "--resetbase");
     let imdb = args.iter().any(|a| a == "--imdb");
     let recycle = args.iter().any(|a| a == "--recycle")
         || (apply && !args.iter().any(|a| a == "--no-recycle"));
@@ -1261,10 +1271,12 @@ fn real_main() {
 
     // ---- crash dump file to free space immediately (force ownership + delete) ----
     let mut rules: Vec<Rule> = vec![dedicated_dump_rule()];
-        // WATCHDOG rules
+    // v1.15.0: pagefile.sys / swapfile.sys are NEVER touched unless --pagefile is passed.
+    if pagefile_opt {
         rules.push(pagefile_shrink_rule());
         rules.push(swapfile_delete_rule());
-        rules.push(recycle_bin_rule());
+    }
+    rules.push(recycle_bin_rule());
 
     // ---- machine temp & scratch (with root-level *.ps1 guard for C:\Temp) ----
     {
@@ -2254,17 +2266,22 @@ fn real_main() {
     if compress && apply {
         rules_generic::run_compress(&user, &local, &pd);
     }
+    if compress_cold && apply {
+        rules_generic::run_compress_cold(&pd);
+    }
 
     if deep && apply {
-        println!("\n--deep: running DISM StartComponentCleanup (this can take 5-20 min)...");
+        println!(
+            "\n--deep: running DISM StartComponentCleanup{} (this can take 5-20 min)...",
+            if resetbase { " /ResetBase (irreversible)" } else { " (update rollback kept; add --resetbase to drop it)" }
+        );
+        let mut dism_args = vec!["/Online", "/Cleanup-Image", "/StartComponentCleanup"];
+        if resetbase {
+            dism_args.push("/ResetBase");
+        }
+        dism_args.push("/NoRestart");
         let st = Command::new("C:\\Windows\\System32\\Dism.exe")
-            .args([
-                "/Online",
-                "/Cleanup-Image",
-                "/StartComponentCleanup",
-                "/ResetBase",
-                "/NoRestart",
-            ])
+            .args(&dism_args)
             .status();
         match st {
             Ok(s) => println!("DISM exit: {}", s.code().unwrap_or(-1)),
@@ -2297,13 +2314,12 @@ fn real_main() {
         }
     }
 
-    if apply {
-        // Pagefile cap assertion (binary backstop — text edits cannot flip this):
-        // Immediate C: pagefile shrink and delete rule
+    if apply && pagefile_opt {
+        // --pagefile only (v1.15.0: never by default): assert the F: pagefile config.
         // the machine's repair/RAM tooling keeps re-imposing a 48-96 GB pagefile, and
         // the profile `addph` function sets AutomaticManagedPagefile=true, under which
         // Windows IGNORES PagingFiles and recomputes its own 48 GB config. Both knobs
-        // are asserted on every run so the intended config wins at the next boot.
+        // are asserted so the intended config wins at the next boot.
         let _ = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -2311,6 +2327,8 @@ fn real_main() {
                 "$c = Get-WmiObject Win32_ComputerSystem -EnableAllPrivileges; if ($c.AutomaticManagedPagefile) { $c.AutomaticManagedPagefile = $false; $null = $c.Put() }; Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Value 'F:\\pagefile.sys 16384 65536' -Type MultiString",
             ])
             .status();
+    }
+    if apply {
         // Delivery Optimization cache: the file walker CANNOT touch it (NetworkService
         // profile ACLs block even elevated walkers — the tree rule silently did nothing
         // while 6 GB piled up). Use the supported API + cap the cache at 1 GB.
@@ -2343,17 +2361,16 @@ fn real_main() {
             gb(free1 as u64),
             delta
         );
-        // hard guarantee this tool is built around: >= 1785 GB free after every --apply
-        let target: f64 = 1785.0;
-        let free_gb = free1 as f64 / 1073741824.0;
-        if free_gb >= target {
-            println!("TARGET 1785 GB: HELD ({:.2} GB free)", free_gb);
-        } else {
-            println!(
-                "TARGET 1785 GB: short by {:.2} GB — the 48 GB pagefile file shrinks to 16 GB at next reboot (+32 GB); watchdog task MichWatchdog keeps the pagefile cap, VSS 1 GB cap, bun junction and kiri sparse enforced every 5 min -> ~1792 GB permanently",
-                target - free_gb
-            );
-        }
+        // v1.15.0: no fixed GB target (the old 1785 GB one needed the pagefile shrunk).
+        // Report the honest ceiling: what is left once the kept pagefile is set aside.
+        let total_b = total.max(0) as u64;
+        let pf_b = paging_files_bytes();
+        println!(
+            "C: {} total; pagefile/swapfile {} kept (touched only with --pagefile); everything else uses {}",
+            gb(total_b),
+            gb(pf_b),
+            gb(total_b.saturating_sub(free1 as u64).saturating_sub(pf_b))
+        );
     }
 
     println!("\n=== BIG OPTIONAL WINS (need your decision — NOT deleted) ===");
@@ -2369,11 +2386,20 @@ fn real_main() {
             println!("  {:>10}  {}", gb(sz), label);
         }
     }
-    println!("\nPagefile: every --apply re-asserts fixed 16 GB initial / 64 GB max (48 GB file -> 16 GB at next");
-    println!("reboot; commit ceiling ~158 GB, bigger than today's 141). Boot task MichBootFinish2 finishes the");
-    println!(
-        "remaining junctions + WSL kiri sparse + pagefile assert at next logon, then self-deletes."
-    );
+    if pagefile_opt {
+        println!("\nPagefile (--pagefile): asserted fixed F:\\pagefile.sys 16 GB initial / 64 GB max for next boot.");
+    } else {
+        println!("\nPagefile: untouched (pass --pagefile to run the pagefile/swapfile rules).");
+    }
+}
+
+/// Bytes held by C:\pagefile.sys + C:\swapfile.sys (0 for a missing file).
+fn paging_files_bytes() -> u64 {
+    ["C:\\pagefile.sys", "C:\\swapfile.sys"]
+        .iter()
+        .filter_map(|p| file_meta(Path::new(p)))
+        .map(|m| m.len())
+        .sum()
 }
 
 // ------------------------------------------------------------------ tests --
@@ -2585,11 +2611,20 @@ mod tests {
 
     #[test]
     fn target_and_pagefile_guard() {
-        // the tool must target 1785 GB and assert the F: pagefile
+        // v1.15.0: pagefile/swapfile rules and the PagingFiles assert are opt-in only
         let src = include_str!("main.rs");
+        let gate = "    if pagefile_opt {\n        rules.push(pagefile_shrink_rule());\n        rules.push(swapfile_delete_rule());\n    }";
         assert!(
-            src.contains("let target: f64 = 1785.0;"),
-            "target must be 1785 GB"
+            src.replace("\r\n", "\n").contains(gate),
+            "pagefile/swapfile rules must be gated by --pagefile"
+        );
+        assert!(
+            src.contains("if apply && pagefile_opt {"),
+            "PagingFiles assert must be gated by --pagefile"
+        );
+        assert!(
+            !src.contains(&["let target: f64 = ", "1785.0;"].concat()),
+            "no fixed target that needs the pagefile shrunk"
         );
         assert!(
             src.contains("F:\\\\pagefile.sys 16384 65536"),

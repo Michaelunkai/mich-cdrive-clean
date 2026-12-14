@@ -49,6 +49,8 @@ Also new in v1.9.0: `x-wer-reportqueue` / `x-wer-reportarch` (WER ReportQueue/Re
 
 **v1.14.0 — 40-agent scan, round 3** — `--compress` is now pure Rust: it drives `compact.exe /exe:lzx` over Program Files, Program Files (x86), dev-tool dirs and vendor ProgramData, **only for safe file types and never `.sys` drivers** (nothing deleted; `compact /u` undoes it; first run gained 6.37 GB). The old PowerShell `compress.ps1` path, which compressed every file type, is removed. New rules: `g-test-data-dirs` (`test-data-<timestamp>` test-harness dumps, 896 MB found inside System32), `g-crash-telemetry` (`Saved\Crashes`, `sentry`, Crashpad reports, BrowserMetrics `*.pma` > 14 d), `g-aside-installs` (`<app>.broken`/`.old` renamed-aside app dirs idle > 7 d, only while the live `<app>` folder exists), `g-hiberfil-guard` (a stray `hiberfil.sys` while hibernation is disabled → `powercfg /h off`; an 18.7 GB one was planted by a third-party repair tool).
 
+**v1.15.0 — pagefile hands-off, cold compression** — the pagefile is **never touched by default**: `c-pagefile`, `c-swapfile` and the `PagingFiles`/`AutomaticManagedPagefile` assert run only with `--pagefile`. The fixed 1785 GB target (only reachable by shrinking the pagefile) is gone. Every `--apply` instead prints C: total, the kept pagefile/swapfile size and what everything else uses. `--deep` now keeps update rollback (`StartComponentCleanup` without `/ResetBase`); add `--resetbase` for the irreversible version. New `--compress-cold` (also part of `--compress`) uses NTFS **XPRESS16K** (fast decompress) only on cold data: Corsair iCUE game-SDK effect profiles (`ProgramData\Corsair\CUE5\GameSDKEffects\*.cueprofile`, 1.55 GB, measured 7.3:1, ~1.4 GB back; a 12 MB profile reads in ~6 ms; re-runs cost ~20 ms). Measured and rejected: `Windows\Installer` / `Package Cache` MSIs compress 2 % (not worth it), DriverStore holds no duplicate drivers. The `rustcc` wrapper fix makes no-arg `rustcc` really `--apply`: `$a = if (..) {..} else { @('--apply') }` became the string `--apply`, which splatted as `- - a p p l y`, so every run was a silent dry run.
+
 ## Safety model
 
 1. Only rule-named targets are walked. 2. A global **PROTECTED prefix list** (`Windows\Installer`, `Package Cache`, `WinSxS`, `DriverStore`, live session dirs, the tool's own folder) is checked before **every** deletion. 3. Reparse points are never crossed — junction relocations can't be double-counted or broken. 4. Locked files are skipped, never forced — close the app, run again. 5. Age gates everywhere (2 h – 30 d per category) so nothing in-flight dies. 6. App-version dirs: **all-or-nothing** (`tree_in_use` guard). 7. Multi-GB optional wins (Docker app dir, WSL disks, unused venvs) are printed as *your* decision — never taken.
@@ -59,8 +61,10 @@ Download **`mich-cdrive-clean.exe`** from the [latest release](https://github.co
 
 ```text
 mich-cdrive-clean                    dry run — reports what WOULD be freed (default, always safe)
-mich-cdrive-clean --apply            clean + assert pagefile/DO-cache configs + verify the 1785 GB target
-mich-cdrive-clean --apply --deep     additionally DISM StartComponentCleanup + VSS cap (5-20 min)
+mich-cdrive-clean --apply            clean + DO-cache cap; reports C: total / kept pagefile / everything else
+mich-cdrive-clean --apply --compress-cold   + XPRESS16K on cold data only (Corsair effect profiles)
+mich-cdrive-clean --apply --deep     additionally DISM StartComponentCleanup (rollback kept) + VSS cap (5-20 min)
+mich-cdrive-clean --apply --pagefile pagefile/swapfile rules + F: pagefile assert (off by default)
 mich-cdrive-clean --tips             only the big optional wins
 ```
 

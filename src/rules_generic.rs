@@ -656,6 +656,34 @@ pub fn run_compress(user: &Path, local: &Path, pd: &Path) {
     println!("--compress gained {}", crate::gb(free1.saturating_sub(free0)));
 }
 
+/// Cold data for --compress-cold: (dir, file pattern). Only files apps read rarely and
+/// that compress very well, so there is no measurable slowdown. Corsair iCUE game-SDK
+/// effect profiles: 1.55 GB of *.cueprofile, 7.3:1 with XPRESS16K (measured 2026-12-14),
+/// a 12 MB profile reads back in ~6 ms.
+pub fn compress_cold_targets(pd: &Path) -> Vec<(PathBuf, &'static str)> {
+    vec![(pd.join("Corsair\\CUE5\\GameSDKEffects"), "*.cueprofile")]
+}
+
+/// XPRESS16K (fast decompress, unlike LZX) on cold data only; nothing deleted, undo: compact /u.
+/// Idempotent: an already-compressed tree costs ~20 ms.
+pub fn run_compress_cold(pd: &Path) {
+    let free0 = crate::free_bytes_c();
+    println!("\n--compress-cold: NTFS XPRESS16K on cold data (nothing deleted; undo with compact /u)...");
+    for (d, pat) in compress_cold_targets(pd) {
+        if !is_real_dir(&d) {
+            continue;
+        }
+        let st = std::process::Command::new("C:\\Windows\\System32\\compact.exe")
+            .args(["/c".to_string(), format!("/s:{}", d.display()), "/i".into(), "/q".into(), "/exe:xpress16k".into(), pat.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = st;
+    }
+    let free1 = crate::free_bytes_c();
+    println!("--compress-cold gained {}", crate::gb(free1.saturating_sub(free0)));
+}
+
 /// Parse `reg query ... /v HibernateEnabled` output: true only for an explicit 0x0.
 pub fn hibernate_disabled(out: &str) -> bool {
     out.lines()
@@ -730,6 +758,18 @@ mod tests {
         assert_eq!(parse_ver("v8"), None);
         assert_eq!(parse_ver("1.2abc"), None);
         assert!(parse_ver("2.1.9") < parse_ver("2.1.10")); // numeric, not lexical
+    }
+
+    #[test]
+    fn compress_cold_is_narrow() {
+        // cold set: only the Corsair game-effect profiles, never binaries/.sys/whole trees
+        let t = compress_cold_targets(Path::new("C:\\ProgramData"));
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, PathBuf::from("C:\\ProgramData\\Corsair\\CUE5\\GameSDKEffects"));
+        assert_eq!(t[0].1, "*.cueprofile");
+        for (_, pat) in &t {
+            assert!(!pat.contains(".sys") && !pat.contains(".exe") && !pat.contains(".dll") && *pat != "*");
+        }
     }
 
     #[test]
