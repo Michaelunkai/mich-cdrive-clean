@@ -231,6 +231,8 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
     rules.push(tree_rule("x-webview2-cache", "WebView2 cache > 2d", l.join("Microsoft\\EdgeWebView\\Cache"), 2));
     rules.push(files_rule("x-choco-logs", "chocolatey *.log > 7d", env.pd.join("chocolatey\\logs"), "*.log", 7));
     rules.push(keep_newest_files("x-pslz-bak", "Documents\\PowerShell profile-*.ps1 backups (keep newest 3)", docs.join("PowerShell\\PSLZ-backups"), "profile-*.ps1", 3));
+    // v1.16.0: the Windows PowerShell 5.1 twin of the same PSLZ backup folder
+    rules.push(keep_newest_files("x-pslz-bak-ps5", "Documents\\WindowsPowerShell profile-*.ps1 backups (keep newest 3)", docs.join("WindowsPowerShell\\PSLZ-backups"), "profile-*.ps1", 3));
     rules.push(Rule {
         name: "x-claude-pslz".into(),
         desc: "C:\\Temp\\claude\\*\\PSLZ-backups idle > 2d".to_string(),

@@ -1144,7 +1144,7 @@ fn decode_log(bytes: &[u8]) -> String {
 
 fn print_help() {
     println!(
-        "mich-cdrive-clean v1.15.0 — safe, aggressive, repeatable C: drive cleaner\n\
+        "mich-cdrive-clean v1.16.0 — safe, aggressive, repeatable C: drive cleaner\n\
          \n\
          USAGE:\n\
          \x20 mich-cdrive-clean                    dry run (reports what WOULD be freed — default, always safe)\n\
@@ -1154,7 +1154,7 @@ fn print_help() {
          \x20 mich-cdrive-clean --apply --deep     also run DISM StartComponentCleanup (WinSxS, 5-20 min; update rollback kept)\n\
          \x20 mich-cdrive-clean --apply --deep --resetbase   ...plus /ResetBase (irreversible: installed updates can no longer be uninstalled)\n\
          \x20 mich-cdrive-clean --apply --pagefile also delete swapfile.sys, try pagefile.sys, assert F: pagefile (OFF by default)\n\
-         \x20 mich-cdrive-clean --apply --compress-cold  NTFS XPRESS16K on cold data only (Corsair iCUE game-effect profiles, ~1.4 GB)\n\
+         \x20 mich-cdrive-clean --apply --compress-cold  NTFS XPRESS16K on cold data only (Corsair iCUE effect profiles + PSScriptAnalyzer compatibility_profiles, ~2.4 GB)\n\
          \x20 mich-cdrive-clean --apply --imdb     (legacy no-op — IMDb caches now auto-clean after 2 days)\n\
          \x20 mich-cdrive-clean --apply --recycle  also empty the C: Recycle Bin\n\
          \x20 mich-cdrive-clean --apply --apps     also purge regenerable app data (Zoom ASR model)\n\
@@ -2127,6 +2127,7 @@ fn real_main() {
     };
     rules_generic::add(&mut rules, &genv);
     rules_generic::add_v113(&mut rules, &genv);
+    rules_generic::add_v116(&mut rules, &genv);
     // v1.9.0 --only=a,b : run only rules whose name contains any listed substring
     if let Some(list) = args.iter().find_map(|a| a.strip_prefix("--only=")) {
         let pats: Vec<String> = list
@@ -2267,7 +2268,7 @@ fn real_main() {
         rules_generic::run_compress(&user, &local, &pd);
     }
     if compress_cold && apply {
-        rules_generic::run_compress_cold(&pd);
+        rules_generic::run_compress_cold(&user, &pd);
     }
 
     if deep && apply {

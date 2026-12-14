@@ -51,6 +51,27 @@ Also new in v1.9.0: `x-wer-reportqueue` / `x-wer-reportarch` (WER ReportQueue/Re
 
 **v1.15.0 — pagefile hands-off, cold compression** — the pagefile is **never touched by default**: `c-pagefile`, `c-swapfile` and the `PagingFiles`/`AutomaticManagedPagefile` assert run only with `--pagefile`. The fixed 1785 GB target (only reachable by shrinking the pagefile) is gone. Every `--apply` instead prints C: total, the kept pagefile/swapfile size and what everything else uses. `--deep` now keeps update rollback (`StartComponentCleanup` without `/ResetBase`); add `--resetbase` for the irreversible version. New `--compress-cold` (also part of `--compress`) uses NTFS **XPRESS16K** (fast decompress) only on cold data: Corsair iCUE game-SDK effect profiles (`ProgramData\Corsair\CUE5\GameSDKEffects\*.cueprofile`, 1.55 GB, measured 7.3:1, ~1.4 GB back; a 12 MB profile reads in ~6 ms; re-runs cost ~20 ms). Measured and rejected: `Windows\Installer` / `Package Cache` MSIs compress 2 % (not worth it), DriverStore holds no duplicate drivers. The `rustcc` wrapper fix makes no-arg `rustcc` really `--apply`: `$a = if (..) {..} else { @('--apply') }` became the string `--apply`, which splatted as `- - a p p l y`, so every run was a silent dry run.
 
+**v1.16.0: from a review of the 10,000 largest files on C:** These new rules only touch provably dead copies:
+- `g-old-renamed-exes`: `<tool>.old-<pid>.exe` self-update renames beside a *newer* live `<tool>.exe`, older than 7 d. Found `claude-mem.old-41252.exe`, 110 MB.
+- `g-stale-apks`: downloaded `*.apk`/`*.xapk` in Downloads, Desktop, home, `C:\`, `C:\Temp` and Git's own `home\<user>` (used as `$HOME` by misconfigured shells), older than 14 d. Found a 140 MB YouTube APK.
+- `x-pslz-bak-ps5`: the Windows PowerShell twin of `x-pslz-bak`, keeping the newest 3. Freed 13 × 6 MB profile copies.
+- `g-offsite-browser-caches`: component and cache dirs only (`component_crx_cache`, `ProvenanceData`, `Cache`, `Code Cache`, `GPUCache` ...) of Chromium user-data dirs found outside AppData, which are automation profiles. They are cleared only when the whole profile is idle for more than 3 d (newest file in the profile). Cookies, logins and the work files around them are never touched. `~\wk\i19531\ud` holds 378 MB.
+- `--compress-cold` also covers PSScriptAnalyzer `compatibility_profiles\*.json`: 4 copies × 278 MB, 7.7:1 with XPRESS16K, and a 32 MB profile reads in about 12 ms. Copies still under classic LZNT1 (3.6:1) are recompressed with `/f`, but only while such files exist.
+
+**Bug fix (data safety):** `g-app-logs` no longer treats database write-ahead logs as logs. It skips LevelDB `NNNNNN.log` and any `*.log` in a LevelDB dir (`CURRENT`, `MANIFEST-*`, `*.ldb`, `*.sst`) or an ESE dir (`*.chk`, `*.jrs`: BITS `edb.log`, WebCache `V01.log`). Electron `Session Storage`, `shared_proto_db` and `GCM Store` were reachable before.
+
+**Reviewed and deliberately not deleted:**
+- pagefile and swapfile.
+- WSL `ext4.vhdx` (2.32 GB in use inside).
+- Nod's runtime disk and its pending 0.10.15 update. Nod is installed on F: and ran today.
+- Wand `app.asar*.backup`, the revert copy of today's patch.
+- The live Edge automation profile `EdgeProf17`.
+- Edge's four `msedge.dll` paths: these are hardlinks of one file, so deleting them frees nothing.
+- `*.sqlite-wal` / `graph.db-wal`.
+- `Security.evtx`.
+- Game saves.
+- An unsigned "Direct X 13.0.2.4" Advanced Installer bootstrap MSI in `Roaming\Microsoft`. It is not installed and Defender found nothing, but it is suspicious, so it is reported, not auto-deleted.
+
 ## Safety model
 
 1. Only rule-named targets are walked. 2. A global **PROTECTED prefix list** (`Windows\Installer`, `Package Cache`, `WinSxS`, `DriverStore`, live session dirs, the tool's own folder) is checked before **every** deletion. 3. Reparse points are never crossed — junction relocations can't be double-counted or broken. 4. Locked files are skipped, never forced — close the app, run again. 5. Age gates everywhere (2 h – 30 d per category) so nothing in-flight dies. 6. App-version dirs: **all-or-nothing** (`tree_in_use` guard). 7. Multi-GB optional wins (Docker app dir, WSL disks, unused venvs) are printed as *your* decision — never taken.

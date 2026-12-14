@@ -247,6 +247,24 @@ fn idle_child_dirs(
     }
 }
 
+/// LevelDB names its write-ahead log NNNNNN.log (000003.log): database state, not a log.
+pub fn is_leveldb_log_name(n: &str) -> bool {
+    n.len() == 10 && n.ends_with(".log") && n[..6].chars().all(|c| c.is_ascii_digit())
+}
+
+/// True for a LevelDB (CURRENT, MANIFEST-*, *.ldb, *.sst) or ESE (*.chk, *.jrs) database dir,
+/// whose *.log files are transaction logs. Lowercase file names in.
+pub fn is_txn_db_dir<I: IntoIterator<Item = String>>(names: I) -> bool {
+    names.into_iter().any(|n| {
+        n == "current"
+            || n.starts_with("manifest-")
+            || n.ends_with(".ldb")
+            || n.ends_with(".sst")
+            || n.ends_with(".chk")
+            || n.ends_with(".jrs")
+    })
+}
+
 fn is_log_name(n: &str) -> bool {
     if n.ends_with(".log") || n.ends_with(".etl") || n.ends_with(".log.old") || n.ends_with(".log.bak") {
         return true;
@@ -551,7 +569,11 @@ pub fn add_v113(rules: &mut Vec<Rule>, env: &Env) {
                         continue;
                     }
                     let Ok(rd) = fs::read_dir(&d) else { continue };
-                    for ent in rd.flatten() {
+                    let ents: Vec<fs::DirEntry> = rd.flatten().collect();
+                    // v1.16.0: a LevelDB / ESE database dir keeps its write-ahead log as *.log
+                    // (000003.log, edb.log, V01.log): that is database state, never a log file.
+                    let db_dir = is_txn_db_dir(ents.iter().map(|e| e.file_name().to_string_lossy().to_lowercase()));
+                    for ent in ents {
                         let p = ent.path();
                         let Some(md) = crate::file_meta(&p) else { continue };
                         if crate::is_reparse(&md) {
@@ -564,11 +586,189 @@ pub fn add_v113(rules: &mut Vec<Rule>, env: &Env) {
                             continue;
                         }
                         let n = ent.file_name().to_string_lossy().to_lowercase();
-                        if is_log_name(&n) {
+                        if !db_dir && is_log_name(&n) && !is_leveldb_log_name(&n) {
                             let e = crate::Entry { path: p, size: md.len(), mtime: crate::mtime_of(&md) };
                             crate::delete_file(ctx, &e, 14, st, None);
                         }
                     }
+                }
+            }
+        }),
+    });
+}
+
+/// "claude-mem.old-41252.exe" -> "claude-mem.exe"; "x.old.exe" -> "x.exe". None otherwise.
+pub fn renamed_old_exe_live(n: &str) -> Option<String> {
+    let l = n.to_ascii_lowercase(); // same byte offsets as n (slicing below)
+    let stem = l.strip_suffix(".exe")?;
+    let i = stem.rfind(".old")?;
+    let tail = &stem[i + 4..];
+    let ok = tail.is_empty() || (tail.starts_with('-') && tail.len() > 1 && tail[1..].chars().all(|c| c.is_ascii_digit()));
+    if i == 0 || !ok {
+        return None;
+    }
+    Some(format!("{}.exe", &n[..i]))
+}
+
+/// Android package downloads (installer analog of setup.exe).
+pub fn is_apk_name(n: &str) -> bool {
+    [".apk", ".xapk", ".apks", ".apkm"].iter().any(|x| n.ends_with(x))
+}
+
+/// Regenerable Chromium component/cache dirs inside a user-data dir (never profile state).
+const UD_CACHE_DIRS: &[&str] = &[
+    "component_crx_cache", "ProvenanceData", "optimization_guide_model_store", "GrShaderCache",
+    "GraphiteDawnCache", "ShaderCache",
+];
+const UD_PROFILE_CACHE_DIRS: &[&str] = &["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"];
+/// Home children never searched for throwaway browser profiles (libraries / app data).
+const HOME_SKIP: &[&str] = &[
+    "appdata", "documents", "desktop", "downloads", "pictures", "videos", "music", "onedrive",
+    "favorites", "links", "saved games", "contacts", "searches", "3d objects",
+];
+
+/// v1.16.0 rules from the b.txt top-10000 C: file review (2026-12-14).
+pub fn add_v116(rules: &mut Vec<Rule>, env: &Env) {
+    let u = env.user.clone();
+    let l = env.local.clone();
+
+    // Self-update renames: <tool>.old-<pid>.exe / <tool>.old.exe next to a NEWER live <tool>.exe
+    // (claude-mem.old-41252.exe, 110 MB, Nov 11; live claude-mem.exe Dec 13). > 7d, never locked.
+    let (u2, l2, r2) = (u.clone(), l.clone(), env.roaming.clone());
+    rules.push(Rule {
+        name: "g-old-renamed-exes".into(),
+        desc: "<tool>.old-<n>.exe self-update renames beside a newer live <tool>.exe > 7d".to_string(),
+        run: Box::new(move |ctx, st| {
+            let mut dirs = vec![u2.join(".local\\bin"), u2.join(".bun\\bin"), r2.join("npm")];
+            if let Ok(rd) = fs::read_dir(&l2) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if is_real_dir(&p) {
+                        dirs.push(p.join("bin"));
+                        dirs.push(p);
+                    }
+                }
+            }
+            for d in &dirs {
+                let Ok(rd) = fs::read_dir(d) else { continue };
+                for ent in rd.flatten() {
+                    let n = ent.file_name().to_string_lossy().to_string();
+                    let Some(live) = renamed_old_exe_live(&n) else { continue };
+                    let p = ent.path();
+                    let Some(md) = crate::file_meta(&p) else { continue };
+                    let Some(lm) = crate::file_meta(&d.join(&live)) else { continue };
+                    if md.is_dir() || crate::is_reparse(&md) || crate::mtime_of(&lm) <= crate::mtime_of(&md) {
+                        continue;
+                    }
+                    let e = crate::Entry { path: p, size: md.len(), mtime: crate::mtime_of(&md) };
+                    crate::delete_file(ctx, &e, 7, st, None);
+                }
+            }
+        }),
+    });
+
+    // Downloaded Android packages in download-ish dirs (incl. Git's own home dir, used as $HOME
+    // by misconfigured shells: morphe-youtube-latest.apk, 147 MB, Nov 8). Long gate: > 14d.
+    let mut adirs: Vec<PathBuf> = vec![
+        u.join("Downloads"),
+        u.join("Desktop"),
+        u.clone(),
+        PathBuf::from("C:\\"),
+        PathBuf::from("C:\\Temp"),
+    ];
+    if let Ok(rd) = fs::read_dir("C:\\Program Files\\Git\\home") {
+        adirs.extend(rd.flatten().map(|e| e.path()).filter(|p| is_real_dir(p)));
+    }
+    rules.push(Rule {
+        name: "g-stale-apks".into(),
+        desc: "downloaded *.apk/*.xapk/*.apks in Downloads/Desktop/home/C:\\/C:\\Temp/Git home > 14d".to_string(),
+        run: Box::new(move |ctx, st| {
+            for d in &adirs {
+                let Ok(rd) = fs::read_dir(d) else { continue };
+                for ent in rd.flatten() {
+                    let n = ent.file_name().to_string_lossy().to_lowercase();
+                    if !is_apk_name(&n) {
+                        continue;
+                    }
+                    let p = ent.path();
+                    let Some(md) = crate::file_meta(&p) else { continue };
+                    if md.is_dir() || crate::is_reparse(&md) {
+                        continue;
+                    }
+                    let e = crate::Entry { path: p, size: md.len(), mtime: crate::mtime_of(&md) };
+                    crate::delete_file(ctx, &e, 14, st, None);
+                }
+            }
+        }),
+    });
+
+    // Throwaway automation browser profiles OUTSIDE AppData (e.g. ~\wk\i19531\ud): only their
+    // regenerable component/cache dirs, never cookies/logins/state or the work files around them.
+    // A user-data dir is one holding a "Local State" file, <= 3 levels below a home child. > 3d.
+    let uh = u.clone();
+    rules.push(Rule {
+        name: "g-offsite-browser-caches".into(),
+        desc: "component/cache dirs of Chromium user-data dirs outside AppData (automation profiles) > 3d".to_string(),
+        run: Box::new(move |ctx, st| {
+            let Ok(rd) = fs::read_dir(&uh) else { return };
+            let mut stack: Vec<(PathBuf, u32)> = rd
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    !n.starts_with('.') && !HOME_SKIP.iter().any(|s| n == *s || n.starts_with("onedrive"))
+                })
+                .map(|e| (e.path(), 1))
+                .filter(|(p, _)| is_real_dir(p))
+                .collect();
+            while let Some((d, depth)) = stack.pop() {
+                if crate::is_protected(ctx, &d) {
+                    continue;
+                }
+                if d.join("Local State").is_file() {
+                    // idle = newest FILE in the whole user-data dir (cache files keep old mtimes,
+                    // so a per-file gate would hit live profiles). Idle <= 3d: count, keep.
+                    let all = crate::collect(&d);
+                    let newest = all.iter().map(|e| e.mtime).max().unwrap_or(0);
+                    let idle = ctx.now.saturating_sub(newest) >= 3 * 86400;
+                    if std::env::var_os("MICH_VERBOSE").is_some() {
+                        eprintln!("  offsite user-data {} -> {}", d.display(), if idle { "idle, caches cleared" } else { "active, kept" });
+                    }
+                    let mut targets: Vec<PathBuf> = UD_CACHE_DIRS.iter().map(|c| d.join(c)).collect();
+                    if let Ok(pr) = fs::read_dir(&d) {
+                        for pe in pr.flatten() {
+                            let pn = pe.file_name().to_string_lossy().to_string();
+                            if pn == "Default" || pn.starts_with("Profile ") {
+                                targets.extend(UD_PROFILE_CACHE_DIRS.iter().map(|c| pe.path().join(c)));
+                            }
+                        }
+                    }
+                    for t in targets {
+                        if !is_real_dir(&t) {
+                            continue;
+                        }
+                        if !idle {
+                            st.young += crate::collect(&t).iter().map(|e| e.size).sum::<u64>();
+                            continue;
+                        }
+                        for e in crate::collect(&t) {
+                            crate::delete_file(ctx, &e, 0, st, None);
+                        }
+                        crate::prune_dirs(ctx, &t);
+                    }
+                    drop(all);
+                    continue; // never descend into a profile
+                }
+                if depth >= 3 {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(&d) else { continue };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    if n == "node_modules" || n == ".git" || !is_real_dir(&p) {
+                        continue;
+                    }
+                    stack.push((p, depth + 1));
                 }
             }
         }),
@@ -660,21 +860,54 @@ pub fn run_compress(user: &Path, local: &Path, pd: &Path) {
 /// that compress very well, so there is no measurable slowdown. Corsair iCUE game-SDK
 /// effect profiles: 1.55 GB of *.cueprofile, 7.3:1 with XPRESS16K (measured 2026-12-14),
 /// a 12 MB profile reads back in ~6 ms.
-pub fn compress_cold_targets(pd: &Path) -> Vec<(PathBuf, &'static str)> {
-    vec![(pd.join("Corsair\\CUE5\\GameSDKEffects"), "*.cueprofile")]
+/// v1.16.0: + PSScriptAnalyzer `compatibility_profiles\*.json` (only read when its opt-in
+/// PSUseCompatible* rules run): 4 copies x 278 MB here, 7.7:1, a 32 MB profile reads in ~16 ms.
+pub fn compress_cold_targets(user: &Path, pd: &Path) -> Vec<(PathBuf, &'static str)> {
+    let mut v = vec![(pd.join("Corsair\\CUE5\\GameSDKEffects"), "*.cueprofile")];
+    let pssa_roots = [
+        user.join("Documents\\PowerShell\\Modules\\PSScriptAnalyzer"),
+        user.join("Documents\\WindowsPowerShell\\Modules\\PSScriptAnalyzer"),
+        user.join(".serena\\language_servers\\static\\PowerShellLanguageServer\\powershell\\PSScriptAnalyzer"),
+        user.join(".serena\\language_servers\\static\\PowerShellLanguageServer\\powershell\\PowerShellEditorServices\\PSScriptAnalyzer"),
+    ];
+    for r in pssa_roots {
+        let Ok(rd) = fs::read_dir(&r) else { continue };
+        for ver in rd.flatten() {
+            let cp = ver.path().join("compatibility_profiles");
+            if is_real_dir(&cp) {
+                v.push((cp, "*.json"));
+            }
+        }
+    }
+    v
 }
 
 /// XPRESS16K (fast decompress, unlike LZX) on cold data only; nothing deleted, undo: compact /u.
 /// Idempotent: an already-compressed tree costs ~20 ms.
-pub fn run_compress_cold(pd: &Path) {
+pub fn run_compress_cold(user: &Path, pd: &Path) {
     let free0 = crate::free_bytes_c();
     println!("\n--compress-cold: NTFS XPRESS16K on cold data (nothing deleted; undo with compact /u)...");
-    for (d, pat) in compress_cold_targets(pd) {
+    for (d, pat) in compress_cold_targets(user, pd) {
         if !is_real_dir(&d) {
             continue;
         }
+        // Files already under classic NTFS (LZNT1, attribute 0x800) compression are skipped by
+        // compact /exe unless forced; LZNT1 gets ~3.6:1 on these, XPRESS16K 7.7:1. Force only
+        // while such files exist, so later runs stay a ~20 ms no-op.
+        let lznt1 = crate::collect(&d).iter().any(|e| {
+            let n = e.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            crate::wild_match(pat, &n)
+                && crate::file_meta(&e.path)
+                    .map(|m| std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x800 != 0)
+                    .unwrap_or(false)
+        });
+        let mut args = vec!["/c".to_string(), format!("/s:{}", d.display()), "/i".into(), "/q".into(), "/exe:xpress16k".into()];
+        if lznt1 {
+            args.push("/f".into());
+        }
+        args.push(pat.to_string());
         let st = std::process::Command::new("C:\\Windows\\System32\\compact.exe")
-            .args(["/c".to_string(), format!("/s:{}", d.display()), "/i".into(), "/q".into(), "/exe:xpress16k".into(), pat.to_string()])
+            .args(&args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -762,14 +995,44 @@ mod tests {
 
     #[test]
     fn compress_cold_is_narrow() {
-        // cold set: only the Corsair game-effect profiles, never binaries/.sys/whole trees
-        let t = compress_cold_targets(Path::new("C:\\ProgramData"));
-        assert_eq!(t.len(), 1);
+        // cold set: Corsair game-effect profiles + PSScriptAnalyzer compatibility_profiles only,
+        // never binaries/.sys/whole trees
+        let t = compress_cold_targets(Path::new("C:\\NoSuchUser"), Path::new("C:\\ProgramData"));
         assert_eq!(t[0].0, PathBuf::from("C:\\ProgramData\\Corsair\\CUE5\\GameSDKEffects"));
         assert_eq!(t[0].1, "*.cueprofile");
-        for (_, pat) in &t {
+        for (d, pat) in &t {
             assert!(!pat.contains(".sys") && !pat.contains(".exe") && !pat.contains(".dll") && *pat != "*");
+            let ds = d.to_string_lossy().to_lowercase();
+            assert!(ds.ends_with("gamesdkeffects") || ds.ends_with("\\compatibility_profiles"), "{ds}");
         }
+    }
+
+    #[test]
+    fn renamed_old_exes() {
+        assert_eq!(renamed_old_exe_live("claude-mem.old-41252.exe").as_deref(), Some("claude-mem.exe"));
+        assert_eq!(renamed_old_exe_live("Tool.old.exe").as_deref(), Some("Tool.exe"));
+        assert_eq!(renamed_old_exe_live("claude-mem.exe"), None);
+        assert_eq!(renamed_old_exe_live("gold.exe"), None); // ".old" must be a separate tag
+        assert_eq!(renamed_old_exe_live("x.older.exe"), None);
+        assert_eq!(renamed_old_exe_live("x.old-abc.exe"), None);
+        assert_eq!(renamed_old_exe_live(".old.exe"), None);
+    }
+
+    #[test]
+    fn db_logs_are_never_logs() {
+        assert!(is_leveldb_log_name("000003.log"));
+        assert!(!is_leveldb_log_name("main1.log"));
+        assert!(is_txn_db_dir(["current".to_string(), "000003.log".to_string()]));
+        assert!(is_txn_db_dir(["edb.chk".to_string(), "edb.log".to_string()]));
+        assert!(is_txn_db_dir(["manifest-000001".to_string()]));
+        assert!(!is_txn_db_dir(["app.log".to_string(), "app.log.1".to_string()]));
+    }
+
+    #[test]
+    fn apk_names() {
+        assert!(is_apk_name("morphe-youtube-latest.apk"));
+        assert!(is_apk_name("x.xapk"));
+        assert!(!is_apk_name("apk-notes.txt"));
     }
 
     #[test]
