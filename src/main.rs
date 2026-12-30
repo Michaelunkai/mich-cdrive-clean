@@ -727,7 +727,12 @@ fn keep_newest_files(
             if items.len() <= keep {
                 return;
             }
-            items.sort_by_key(|a| a.1); // oldest first
+            // oldest first; files named by version (2.1.99, 2.1.358) by version, because a re-extracted old one has a new date
+            items.sort_by_key(|a| {
+                let n = a.0.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let v = if n.starts_with(|c: char| c.is_ascii_digit()) { crate::rules_generic::parse_ver(&n) } else { None };
+                (v.unwrap_or_default(), a.1)
+            });
             let skipn = items.len() - keep;
             for (p, _) in items.iter().take(skipn) {
                 let size = file_meta(p).map(|m| m.len()).unwrap_or(0);
@@ -850,16 +855,9 @@ fn dedicated_dump_rule() -> Rule {
                     "/C",
                 ])
                 .status();
-            // Stop WerSvc to release any crash dump handles, then disable crash dumps
+            // Stop WerSvc to release any crash dump handles (the crash dump setting stays as it is)
             let _ = Command::new("sc.exe")
                 .args(["stop", "WerSvc"])
-                .status();
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl'; Set-ItemProperty $k -Name CrashDumpEnabled -Value 0 -Type DWord -ErrorAction SilentlyContinue;",
-                ])
                 .status();
             // attempt delete again
             if delete_dd_plain(&path) {
@@ -1144,7 +1142,7 @@ fn decode_log(bytes: &[u8]) -> String {
 
 fn print_help() {
     println!(
-        "mich-cdrive-clean v1.16.0 — safe, aggressive, repeatable C: drive cleaner\n\
+        "mich-cdrive-clean v1.16.1 — safe, aggressive, repeatable C: drive cleaner\n\
          \n\
          USAGE:\n\
          \x20 mich-cdrive-clean                    dry run (reports what WOULD be freed — default, always safe)\n\
@@ -1215,7 +1213,7 @@ fn real_main() {
         return;
     }
 
-    // v1.10.0: --apply needs admin for DISM, shadow-storage cap, DO policy and
+    // v1.10.0: --apply needs admin for DISM, DO policy and
     // pagefile settings. Not elevated -> relaunch self via UAC, mirror its output
     // here, exit with its code. UAC declined -> continue unelevated.
     if apply && !is_admin() && !args.iter().any(|a| a == "--elevated" || a == "--no-elevate") {
@@ -1312,7 +1310,8 @@ fn real_main() {
                         }
                         // IMDb caches have their own 2-day-gated rules (never age-0 here)
                         let s = path_lc(p);
-                        s.starts_with("c:\\temp\\imdb-datasets") || s.starts_with("c:\\temp\\s22")
+                        // claude: work of running sessions; freshly unpacked files carry old dates. It has its own rules.
+                        s.starts_with("c:\\temp\\claude\\") || s.starts_with("c:\\temp\\imdb-datasets") || s.starts_with("c:\\temp\\s22")
                     };
                     for e in collect(&temp_root2) {
                         delete_file(ctx, &e, 1, st, Some(&guard)); // 1-day age gate for temp dirs
@@ -1465,7 +1464,6 @@ fn real_main() {
         "vstor_redist.exe",
         14,
     ));
-    rules.push(files_rule("a-redist-gcc", "GIGABYTE EasyTune vc_redist > 14d", PathBuf::from("C:\\Program Files\\GIGABYTE\\Control Center\\Lib\\MBEasyTune\\ExtSoftware\\EasyTuneEngineService"), "VC_redist*.exe", 14));
     rules.push(files_rule(
         "a-macrium-bak",
         "Macrium .BAK leftovers > 14d",
@@ -1695,7 +1693,7 @@ fn real_main() {
                         }
                     }
                 }
-                local_names.sort();
+                local_names.sort_by_key(|n| crate::rules_generic::parse_ver(n)); // numeric: 2.1.99 < 2.1.358
                 let newest_local = match local_names.last() {
                     Some(v) => v.clone(),
                     None => return, // no .local install -> leave Roaming alone
@@ -2288,12 +2286,8 @@ fn real_main() {
             Ok(s) => println!("DISM exit: {}", s.code().unwrap_or(-1)),
             Err(e) => println!("DISM failed to launch: {e}"),
         }
-        // keep System Restore capped at 2GB on C: (prevents the multi-GB shadow churn)
-        let cap = "Get-WmiObject Win32_ShadowStorage | Where-Object { $_.DiffVolume.DeviceID -like '*Volume{50e23298*' } | ForEach-Object { $_.MaxSpace = 2147483648; $_.Put() } | Out-Null; vssadmin list shadowstorage";
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", cap])
-            .status()
-            .map(|s| println!("shadow-cap exit: {}", s.code().unwrap_or(-1)));
+        // Restore points are never deleted or capped here (v1.16.1): both happened a few seconds after ccc made a new
+        // point and left the PC without any. The ccc step crestore owns them.
     }
 
     if do_reloc && apply {
@@ -2339,11 +2333,6 @@ fn real_main() {
                 "-Command",
                 "Delete-DeliveryOptimizationCache -Force -ErrorAction SilentlyContinue | Out-Null; New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization' -Force | Out-Null; Set-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization' -Name MaxCacheSize -Value 1024 -Type DWord",
             ])
-            .status();
-        // VSS shadows: every servicing pass creates a ~1 GB shadow at the capped limit.
-        // Bounded churn win — delete on each run (established policy on this machine).
-        let _ = Command::new("vssadmin.exe")
-            .args(["delete", "shadows", "/for=C:", "/all", "/quiet"])
             .status();
         // DedicatedDump.sys is now handled by the dedicated_dump_rule() above —
         // it takes ownership, disables crash dumps, and queues boot deletion.

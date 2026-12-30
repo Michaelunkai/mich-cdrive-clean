@@ -169,7 +169,7 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
     rules.push(keep_newest_files("x-profsrc-bak", "ProfileSources *.bak-* (keep newest 3)", docs.join("WindowsPowerShell\\ProfileSources"), "*.bak-*", 3));
     rules.push(keep_newest_files("x-ps-bak", "Documents\\PowerShell *.bak_* (keep newest 3)", docs.join("PowerShell"), "*.bak_*", 3));
     rules.push(keep_newest_files("x-ps-before", "Documents\\PowerShell *.before-* (keep newest 3)", docs.join("PowerShell"), "*.before-*", 3));
-    rules.push(keep_newest_files("x-docs-bak", "Documents *.bak profile backups (keep newest 3)", docs.clone(), "*.bak", 3));
+    // no rule for *.bak in all of Documents: those can be anybody's backups
     rules.push(keep_newest_files("x-ps-aadb", "Documents\\PowerShell *.aadb-backup-* (keep newest 3)", docs.join("PowerShell"), "*.aadb-backup-*", 3));
 
     // v1.8.0: more regenerable caches (browser-engine cache dirs only, never profiles/logins)
@@ -219,7 +219,7 @@ pub fn add(rules: &mut Vec<Rule>, env: &Env) {
             }),
         });
     }
-    rules.push(tree_rule("x-claude-filehist", "~/.claude/file-history edit snapshots > 3d", u.join(".claude\\file-history"), 3));
+    rules.push(tree_rule("x-claude-filehist", "~/.claude/file-history edit snapshots > 30d", u.join(".claude\\file-history"), 30));
     rules.push(tree_rule("x-claude-shellsnap", "~/.claude/shell-snapshots > 3d", u.join(".claude\\shell-snapshots"), 3));
     rules.push(tree_rule("x-nexe", "~/.nexe build cache > 14d", u.join(".nexe"), 14));
     rules.push(tree_rule("x-winget-cache", "winget installer download cache > 2d", l.join("Temp\\WinGet"), 2));
